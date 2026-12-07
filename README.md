@@ -1,0 +1,104 @@
+<p align="center">
+  <img src="assets/branding/logo.png" width="420" alt="RustyKanali">
+</p>
+
+<h1 align="center">RustyKanali</h1>
+
+<p align="center">Local media playback and display controls for the TRYX PANORAMA SE on Windows.</p>
+
+<p align="center">
+  <a href="https://github.com/NATroutter/RustyKanali/actions/workflows/windows-release.yml"><img src="https://github.com/NATroutter/RustyKanali/actions/workflows/windows-release.yml/badge.svg?branch=main" alt="Windows build"></a>
+  <a href="#getting-started"><img src="https://img.shields.io/badge/Windows-x64-0078D4?logo=windows" alt="Windows x64"></a>
+  <a href="#build-from-source"><img src="https://img.shields.io/badge/Built_with-Rust-CE422B?logo=rust" alt="Built with Rust"></a>
+  <a href="https://github.com/NATroutter/RustyKanali/releases"><img src="https://img.shields.io/badge/GitHub-Releases-24292F?logo=github" alt="GitHub Releases"></a>
+</p>
+
+RustyKanali plays images, GIFs, and video on the cooler using the Windows USB printer driver. Media is prepared locally with FFmpeg. The app does not collect PC statistics or telemetry.
+
+- **Full screen and split screen** with independent media for each side of the display.
+- **Crop and fit** with an interactive preview before encoding.
+- **Recent media** with cached encodes and reusable split presets.
+- **Brightness controls** and live playback progress in the desktop app.
+- **Optional Windows service** for playback after closing the app or rebooting Windows.
+
+## Getting started
+
+You need Windows x64, a TRYX PANORAMA SE with USB ID `391A:1021`, and FFmpeg with the `libx264` encoder. Close the official KANALI app before using RustyKanali so it releases the display.
+
+1. Open `RustyKanali.exe` from [Releases](https://github.com/NATroutter/RustyKanali/releases) or [build it from source](#build-from-source).
+2. In **Settings → FFmpeg → Browse**, select the folder containing `ffmpeg.exe`. To install FFmpeg through the app, select an empty folder and click **Download FFmpeg**.
+3. In **Playback**, choose **Full screen** or **Split screen**. Select media, adjust the crop or choose **Fit to frame**, then click **Done**.
+4. For split playback, choose media for both **Side A** and **Side B**, then click **Apply split**. Click a thumbnail or split preset in **Recent media** to apply it again.
+
+Playback progress appears on the left of the top bar. Service status appears on the right. **Settings → Display devices** shows the connected model, USB ID, supported layouts, firmware, and device app version when available.
+
+**Use automatic** looks for FFmpeg through `RUSTYKANALI_FFMPEG`, then resolves `ffmpeg.exe` on PATH when no override is set. The optional download uses `%LOCALAPPDATA%\RustyKanali\FFmpeg` by default.
+
+## Playback in the background
+
+Standalone playback stops when the app closes. To keep the display playing, install the optional Windows service from **Settings → Windows service**, then apply media while the service is running.
+
+Installation requires administrator approval. The service runs under LocalService and starts with Windows, including before sign-in. It checks the stored layout and media catalog before resuming the last selection. Use **Uninstall service** in Settings to remove it. If you have an older RustyKanali service installed, reinstall it from the current app to enable split playback and brightness.
+
+## Command line
+
+```powershell
+.\RustyKanali.exe probe
+.\RustyKanali.exe devices
+.\RustyKanali.exe inspect
+.\RustyKanali.exe show "C:\Images\still.png"
+.\RustyKanali.exe show "C:\Media\animation.gif" 120
+.\RustyKanali.exe show "C:\Media\video.mp4" --keepalive
+.\RustyKanali.exe stop
+```
+
+| Command | Purpose |
+| --- | --- |
+| `probe` | Find PANORAMA SE USB interfaces without opening them. |
+| `devices` | List recognized TRYX USB display models and their support status. |
+| `inspect` | Read DeviceInfo and the media catalog from one connected cooler. |
+| `show PATH [SECONDS\|--keepalive]` | Prepare and apply media. Optionally keep the connection open for 1–3600 seconds or until stopped. |
+| `show-image PATH [SECONDS [PAUSE_SECONDS]\|--keepalive]` | Apply a still image. An optional second duration keeps the USB connection open after Ping stops for a receive-only diagnostic. |
+| `stop` | End background playback and clear the service's saved startup playback state. |
+
+`show` accepts PNG, JPEG, BMP, GIF, MP4, MOV, MKV, WebM, and AVI. The CLI fits media into 2240 × 1080 at 30 fps and encodes video-only H.264. Stills are encoded as one-minute clips. Each encoded stream must be under 64 MiB.
+
+Exit codes are `0` for success, `1` for an operation failure, and `2` for invalid arguments.
+
+## Build from source
+
+Install the stable Rust MSVC toolchain and the MSVC C++ build tools with a Windows SDK. Run these commands from the **x64 Native Tools Command Prompt for VS 2022** or a shell configured with `vcvars64.bat`.
+
+```powershell
+git clone https://github.com/NATroutter/RustyKanali.git
+cd RustyKanali
+cargo fetch --locked --target x86_64-pc-windows-msvc
+cargo build --locked --offline --release
+```
+
+The desktop, CLI, and Windows service are built into `target/release/RustyKanali.exe`.
+
+```powershell
+cargo fmt --check
+cargo clippy --locked --offline --all-targets -- -D warnings
+cargo test --locked --offline
+```
+
+The Windows workflow builds and tests `main` and pull requests. A version tag builds the executable and creates a draft GitHub release with a SHA-256 checksum.
+
+## Compatibility and support
+
+Playback targets the PANORAMA SE `391A:1021`. Additional TRYX models can appear in the `devices` output for USB discovery. For a connection or playback problem, include the app version from **About**, the device ID and firmware from **Settings → Display devices**, and the error text in [a GitHub issue](https://github.com/NATroutter/RustyKanali/issues/new).
+
+<details>
+<summary>Hardware verification</summary>
+
+On 6 December 2026, the Windows `usbprint.sys` driver discovered a PASE device with firmware `v2.0.6.20260713` and device app `v2.0.4.20260804`. A generated color-bar image was uploaded, matched in FileList at 153,844 bytes, and verified through configuration readback. The color bars remained visible during a 120-second Ping run and the display later went black after the process stopped.
+
+A GIF uploaded through the desktop and an MP4 uploaded through the CLI passed FileList and configuration verification. Visual playback of those files and the result of a separate receive-only diagnostic are pending on-screen confirmation.
+
+</details>
+
+## Credits
+
+RustyKanali is an independent Windows implementation by [NATroutter](https://github.com/NATroutter). It uses [FFmpeg](https://ffmpeg.org/) to prepare media and the [TRYX Linux GUI wire schema](https://github.com/DXVSI/Tryx-Linux-GUI/tree/production/protocol/wire-v1) as a USB protocol reference.

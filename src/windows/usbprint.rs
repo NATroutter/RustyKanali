@@ -1,0 +1,506 @@
+use crate::playback::protocol::{MAX_PAYLOAD, Query};
+use std::ffi::c_void;
+use std::io;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::ptr;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
+const FRAME_HEADER: usize = 8;
+const READ_SIZE: usize = 16 * 1024;
+const ERROR_IO_PENDING: i32 = 997;
+const WAIT_TIMEOUT: i32 = 258;
+
+#[repr(C)]
+struct Overlapped {
+    internal: usize,
+    internal_high: usize,
+    offset: u32,
+    offset_high: u32,
+    event: RawHandle,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateFileW(
+        path: *const u16,
+        access: u32,
+        share: u32,
+        security: *const c_void,
+        disposition: u32,
+        flags: u32,
+        template: RawHandle,
+    ) -> RawHandle;
+    fn CreateEventW(
+        security: *const c_void,
+        manual_reset: i32,
+        initial: i32,
+        name: *const u16,
+    ) -> RawHandle;
+    fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> RawHandle;
+    fn SetEvent(event: RawHandle) -> i32;
+    fn WaitForSingleObject(handle: RawHandle, milliseconds: u32) -> u32;
+    fn ReadFile(
+        handle: RawHandle,
+        buffer: *mut u8,
+        size: u32,
+        count: *mut u32,
+        op: *mut Overlapped,
+    ) -> i32;
+    fn WriteFile(
+        handle: RawHandle,
+        buffer: *const u8,
+        size: u32,
+        count: *mut u32,
+        op: *mut Overlapped,
+    ) -> i32;
+    fn GetOverlappedResultEx(
+        handle: RawHandle,
+        op: *mut Overlapped,
+        count: *mut u32,
+        ms: u32,
+        alertable: i32,
+    ) -> i32;
+    fn GetOverlappedResult(
+        handle: RawHandle,
+        op: *mut Overlapped,
+        count: *mut u32,
+        wait: i32,
+    ) -> i32;
+    fn CancelIoEx(handle: RawHandle, op: *mut Overlapped) -> i32;
+}
+
+pub struct PlaybackStop(OwnedHandle);
+
+impl PlaybackStop {
+    fn name() -> Vec<u16> {
+        "Local\\RustyKanali-PASE-PlaybackStop"
+            .encode_utf16()
+            .chain([0])
+            .collect()
+    }
+
+    pub fn create() -> Result<Self, String> {
+        Self::try_create()?.ok_or_else(|| {
+            "USB playback is already active. Stop it before opening another file.".into()
+        })
+    }
+
+    fn try_create() -> Result<Option<Self>, String> {
+        let event = unsafe { CreateEventW(ptr::null(), 1, 0, Self::name().as_ptr()) };
+        let status = io::Error::last_os_error();
+        if event.is_null() {
+            return Err(format!("could not create playback stop event: {status}"));
+        }
+        let event = unsafe { OwnedHandle::from_raw_handle(event) };
+        if status.raw_os_error() == Some(183) {
+            return Ok(None);
+        }
+        Ok(Some(Self(event)))
+    }
+
+    pub fn take_over() -> Result<(Self, bool), String> {
+        if let Some(event) = Self::try_create()? {
+            return Ok((event, false));
+        }
+        Self::handoff()?;
+        Self::create().map(|event| (event, true))
+    }
+
+    pub fn handoff() -> Result<(), String> {
+        if !Self::signal()? {
+            return Ok(());
+        }
+        // The previous worker drops the USB handle before releasing its event.
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Self::open(0x0010_0000)?.is_some() {
+            if Instant::now() >= deadline {
+                return Err("The previous playback worker is still releasing the display.".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    }
+
+    pub fn request_stop() -> Result<(), String> {
+        if Self::signal()? {
+            Ok(())
+        } else {
+            Err("No background playback is running.".into())
+        }
+    }
+
+    pub fn is_active() -> bool {
+        Self::open(0x0010_0000).is_ok_and(|event| event.is_some())
+    }
+
+    fn open(access: u32) -> Result<Option<OwnedHandle>, String> {
+        let event = unsafe { OpenEventW(access, 0, Self::name().as_ptr()) };
+        if event.is_null() {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(2) {
+                Ok(None)
+            } else {
+                Err(format!("could not open playback stop event: {error}"))
+            };
+        }
+        Ok(Some(unsafe { OwnedHandle::from_raw_handle(event) }))
+    }
+
+    fn signal() -> Result<bool, String> {
+        let Some(event) = Self::open(2)? else {
+            return Ok(false);
+        };
+        if unsafe { SetEvent(event.as_raw_handle()) } == 0 {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        Ok(true)
+    }
+
+    pub fn requested(&self) -> bool {
+        unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) == 0 }
+    }
+}
+
+// The buffer and OVERLAPPED live until completion, including after cancellation.
+struct Operation<'a> {
+    device: &'a OwnedHandle,
+    _event: OwnedHandle,
+    state: Box<Overlapped>,
+    buffer: Vec<u8>,
+    pending: bool,
+}
+
+impl<'a> Operation<'a> {
+    fn new(device: &'a OwnedHandle, buffer: Vec<u8>) -> io::Result<Self> {
+        let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+        if event.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let event = unsafe { OwnedHandle::from_raw_handle(event) };
+        let state = Box::new(Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            event: event.as_raw_handle(),
+        });
+        Ok(Self {
+            device,
+            _event: event,
+            state,
+            buffer,
+            pending: false,
+        })
+    }
+
+    fn start(&mut self, read: bool) -> io::Result<()> {
+        let handle = self.device.as_raw_handle();
+        let size = self.buffer.len() as u32;
+        let result = unsafe {
+            if read {
+                ReadFile(
+                    handle,
+                    self.buffer.as_mut_ptr(),
+                    size,
+                    ptr::null_mut(),
+                    &mut *self.state,
+                )
+            } else {
+                WriteFile(
+                    handle,
+                    self.buffer.as_ptr(),
+                    size,
+                    ptr::null_mut(),
+                    &mut *self.state,
+                )
+            }
+        };
+        if result == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(ERROR_IO_PENDING) {
+                return Err(error);
+            }
+            self.pending = true;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, deadline: Instant) -> io::Result<usize> {
+        let ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u32;
+        let mut count = 0;
+        let result = unsafe {
+            GetOverlappedResultEx(
+                self.device.as_raw_handle(),
+                &mut *self.state,
+                &mut count,
+                ms,
+                0,
+            )
+        };
+        if result == 0 {
+            let error = io::Error::last_os_error();
+            if matches!(error.raw_os_error(), Some(WAIT_TIMEOUT | 996)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "USB transfer timed out",
+                ));
+            }
+            // Keep the completion guard armed for unexpected wait failures.
+            return Err(error);
+        }
+        self.pending = false;
+        Ok(count as usize)
+    }
+}
+
+impl Drop for Operation<'_> {
+    fn drop(&mut self) {
+        if self.pending {
+            let mut count = 0;
+            unsafe {
+                CancelIoEx(self.device.as_raw_handle(), &mut *self.state);
+                GetOverlappedResult(self.device.as_raw_handle(), &mut *self.state, &mut count, 1);
+            }
+        }
+    }
+}
+
+pub struct Session {
+    device: OwnedHandle,
+    buffer: Vec<u8>,
+    track: u64,
+}
+
+impl Session {
+    pub fn open() -> Result<Self, String> {
+        let paths = super::panorama_se_interfaces()?;
+        let path = match paths.as_slice() {
+            [] => return Err("no connected PANORAMA SE (391A:1021) interface found".into()),
+            [path] => path,
+            _ => return Err("multiple PANORAMA SE interfaces found; expected one".into()),
+        };
+        // GENERIC_READ | GENERIC_WRITE, exclusive, OPEN_EXISTING, FILE_FLAG_OVERLAPPED.
+        let handle = unsafe {
+            CreateFileW(
+                path.as_ptr(),
+                0xc0000000,
+                0,
+                ptr::null(),
+                3,
+                0x40000000,
+                ptr::null_mut(),
+            )
+        };
+        if handle as isize == -1 {
+            let error = io::Error::last_os_error();
+            let hint = if error.raw_os_error() == Some(32) {
+                " Close KANALI completely if it is running, then retry."
+            } else {
+                ""
+            };
+            return Err(format!(
+                "opening USB printer interface failed: {error}.{hint}"
+            ));
+        }
+        let device = unsafe { OwnedHandle::from_raw_handle(handle) };
+        let track = (SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_nanos() as u64)
+            .max(1);
+        Ok(Self {
+            device,
+            buffer: Vec::new(),
+            track,
+        })
+    }
+
+    pub fn next_track(&mut self) -> u64 {
+        self.track = self.track.wrapping_add(1).max(1);
+        self.track
+    }
+
+    pub fn inspect() -> Result<(), String> {
+        let mut session = Self::open()?;
+        for query in [Query::DeviceInfo, Query::FileList] {
+            let track = session.next_track();
+            let lines = session
+                .exchange(query.request(track), |payload| {
+                    query.response(payload, track)
+                })
+                .map_err(|error| format!("{}: {error}", query.name()))?;
+            println!("{}", query.name());
+            for line in lines {
+                println!("  {line}");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn write(&self, frame: Vec<u8>) -> Result<(), String> {
+        let deadline = Instant::now() + QUERY_TIMEOUT;
+        send(
+            &mut Operation::new(&self.device, frame).map_err(|e| e.to_string())?,
+            deadline,
+        )
+    }
+
+    pub fn keepalive(
+        &mut self,
+        seconds: Option<u32>,
+        pause_seconds: u32,
+        mut stopped: impl FnMut() -> bool,
+        mut heartbeat: impl FnMut(),
+    ) -> Result<(), String> {
+        let frame = crate::playback::protocol::request(0, 0, 10, b"\x0a\x06hello?");
+        let stop = seconds.map(|seconds| Instant::now() + Duration::from_secs(u64::from(seconds)));
+        let close = stop.map(|stop| stop + Duration::from_secs(u64::from(pause_seconds)));
+        let mut input =
+            Operation::new(&self.device, vec![0; READ_SIZE]).map_err(|e| e.to_string())?;
+        input
+            .start(true)
+            .map_err(|e| format!("keepalive ReadFile submission: {e}"))?;
+        match seconds {
+            Some(seconds) => {
+                crate::desktop::notice(format_args!("USB Ping only for {seconds} seconds"))
+            }
+            None => crate::desktop::notice(format_args!("USB Ping active until stopped")),
+        }
+        let mut sent = 0_u64;
+        let mut paused = false;
+        while close.is_none_or(|close| Instant::now() < close) && !stopped() {
+            heartbeat();
+            let now = Instant::now();
+            let mut tick = now + Duration::from_secs(2);
+            if stop.is_none_or(|stop| now < stop) {
+                tick = stop.map_or(tick, |stop| tick.min(stop));
+                self.write(frame.clone())
+                    .map_err(|e| format!("keepalive Ping write: {e}"))?;
+                sent += 1;
+            } else if !paused {
+                println!(
+                    "USB Ping paused for {pause_seconds} seconds; handle and receive loop remain open"
+                );
+                paused = true;
+            }
+            let tick = close.map_or(tick, |close| tick.min(close));
+            let mut received = 0;
+            while Instant::now() < tick {
+                match input.finish(tick) {
+                    Ok(count) if (1..=input.buffer.len()).contains(&count) => {
+                        received += count;
+                        if received > MAX_PAYLOAD {
+                            return Err("keepalive received too much data".into());
+                        }
+                        self.buffer.extend_from_slice(&input.buffer[..count]);
+                        while let Some(size) = complete_frame_size(&self.buffer)? {
+                            crate::playback::protocol::check_periodic_response(
+                                &self.buffer[FRAME_HEADER..size],
+                            )?;
+                            self.buffer.drain(..size);
+                        }
+                        input = Operation::new(&self.device, vec![0; READ_SIZE])
+                            .map_err(|e| e.to_string())?;
+                        input
+                            .start(true)
+                            .map_err(|e| format!("keepalive ReadFile submission: {e}"))?;
+                    }
+                    Ok(_) => return Err("keepalive received an invalid read length".into()),
+                    Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                        // Win32 waits use whole milliseconds. Honor the tick
+                        // deadline if the wait rounded down and returned early.
+                        std::thread::sleep(tick.saturating_duration_since(Instant::now()));
+                        break;
+                    }
+                    Err(error) => return Err(format!("keepalive read: {error}")),
+                }
+            }
+        }
+        drop(input);
+        crate::desktop::notice(format_args!(
+            "Keepalive stopped after {sent} USB Ping writes"
+        ));
+        Ok(())
+    }
+
+    pub fn exchange<T>(
+        &mut self,
+        frame: Vec<u8>,
+        mut parse: impl FnMut(&[u8]) -> Result<Option<T>, String>,
+    ) -> Result<T, String> {
+        let device = &self.device;
+        let buffer = &mut self.buffer;
+        let deadline = Instant::now() + QUERY_TIMEOUT;
+        let mut input = Operation::new(device, vec![0; READ_SIZE]).map_err(|e| e.to_string())?;
+        let mut output = Operation::new(device, frame).map_err(|e| e.to_string())?;
+        input
+            .start(true)
+            .map_err(|e| format!("ReadFile submission failed: {e}"))?;
+        send(&mut output, deadline)?;
+        let written = output.buffer.len();
+
+        let mut received = 0;
+        loop {
+            let count = input.finish(deadline).map_err(|e| format!("ReadFile completion failed after writing {written} bytes and receiving {received}: {e}"))?;
+            if count == 0 || count > input.buffer.len() {
+                return Err(format!("unexpected USB read length {count}"));
+            }
+            received += count;
+            if received > 2 * MAX_PAYLOAD {
+                return Err("USB response exceeded the transaction byte limit".into());
+            }
+            buffer.extend_from_slice(&input.buffer[..count]);
+            while let Some(frame_size) = complete_frame_size(buffer)? {
+                let result = parse(&buffer[FRAME_HEADER..frame_size])?;
+                buffer.drain(..frame_size);
+                if let Some(lines) = result {
+                    return Ok(lines);
+                }
+            }
+
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "response deadline expired after receiving {received} bytes"
+                ));
+            }
+            input = Operation::new(device, vec![0; READ_SIZE]).map_err(|e| e.to_string())?;
+            input
+                .start(true)
+                .map_err(|e| format!("ReadFile submission failed: {e}"))?;
+        }
+    }
+}
+
+fn send(output: &mut Operation<'_>, deadline: Instant) -> Result<(), String> {
+    output
+        .start(false)
+        .map_err(|e| format!("WriteFile submission failed: {e}"))?;
+    let written = output
+        .finish(deadline)
+        .map_err(|e| format!("WriteFile completion failed: {e}"))?;
+    if written != output.buffer.len() {
+        return Err(format!(
+            "incomplete request write ({written}/{} bytes)",
+            output.buffer.len()
+        ));
+    }
+    Ok(())
+}
+
+fn complete_frame_size(buffer: &[u8]) -> Result<Option<usize>, String> {
+    if buffer.len() < FRAME_HEADER {
+        return Ok(None);
+    }
+    if &buffer[..4] != b"TRYX" {
+        return Err("invalid TRYX frame magic".into());
+    }
+    let payload_size = u32::from_le_bytes(buffer[4..8].try_into().unwrap()) as usize;
+    if payload_size == 0 || payload_size > MAX_PAYLOAD {
+        return Err(format!("invalid TRYX payload size {payload_size}"));
+    }
+    let size = FRAME_HEADER + payload_size;
+    Ok((buffer.len() >= size).then_some(size))
+}

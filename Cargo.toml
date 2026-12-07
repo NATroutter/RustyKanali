@@ -1,0 +1,18 @@
+[package]
+name = "rustykanali"
+version = "0.1.0"
+edition = "2024"
+description = "Local display utility for the TRYX PANORAMA SE"
+authors = ["NATroutter"]
+repository = "https://github.com/NATroutter/RustyKanali"
+
+[[bin]]
+name = "RustyKanali"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.33.3", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
+image = { version = "0.25", default-features = false, features = ["ico", "png"] }
+rfd = { version = "0.16", default-features = false }
+raw-window-handle = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

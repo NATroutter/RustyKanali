@@ -1,0 +1,793 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Frame, Label, ProgressBar, RichText, TextureHandle};
+use egui::vec2;
+
+use crate::playback::{
+    ffmpeg::{self, DownloadProgress},
+    media::{Layout, Target},
+    render,
+};
+use crate::{settings, windows};
+use windows::service;
+
+use super::process_job::ProcessJob;
+use super::tasks::{self, Choice, Event, Events, Work};
+use super::toasts::{Level, Toasts};
+use super::{
+    cache::{self, Recent},
+    crop,
+};
+
+#[path = "app_view.rs"]
+pub(super) mod view;
+use view::{
+    ACCENT, AMBER, BORDER, CarouselMotion, GREEN, MUTED, RecentTile, SURFACE, load_thumbnail,
+    primary, show_progress, status_dot,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Playback,
+    Settings,
+    About,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ServiceState {
+    Absent,
+    Starting,
+    Stopping,
+    Running,
+    Stopped,
+    Unavailable,
+}
+
+impl ServiceState {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Absent => "Standalone",
+            Self::Starting => "Service starting",
+            Self::Stopping => "Service stopping",
+            Self::Running => "Service running",
+            Self::Stopped => "Service stopped",
+            Self::Unavailable => "Service unavailable",
+        }
+    }
+
+    fn action(self) -> Option<bool> {
+        match self {
+            Self::Absent => Some(true),
+            Self::Running | Self::Stopped => Some(false),
+            _ => None,
+        }
+    }
+}
+
+enum EncoderJob {
+    Testing,
+    Downloading(Option<DownloadProgress>),
+}
+
+enum PlaybackStatus {
+    Idle,
+    Working(String, Option<f32>),
+    Playing,
+    Failed(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    Full = 0,
+    Left = 1,
+    Right = 2,
+}
+
+impl Slot {
+    fn target(self) -> Target {
+        if self == Self::Full {
+            Target::Full
+        } else {
+            Target::Half
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Full => "Full screen",
+            Self::Left => "Side A",
+            Self::Right => "Side B",
+        }
+    }
+}
+
+struct CropDialog {
+    id: u64,
+    slot: Slot,
+    editor: Option<crop::Editor>,
+}
+
+struct DisplayDetails {
+    firmware: String,
+    app: String,
+}
+
+pub struct Desktop {
+    logo: Option<TextureHandle>,
+    page: Page,
+    toasts: Toasts,
+    _media_processes: Arc<ProcessJob>,
+    events: Events,
+    inbox: Receiver<Event>,
+    devices: Result<Vec<(&'static str, &'static str)>, String>,
+    service: ServiceState,
+    standalone_active: bool,
+    next_refresh: Instant,
+    service_busy: bool,
+    folder: Option<PathBuf>,
+    encoder: Option<PathBuf>,
+    encoder_job: Option<EncoderJob>,
+    worker: Sender<Work>,
+    work_busy: bool,
+    pending: Option<Layout<Choice>>,
+    read_display: bool,
+    brightness_write: Option<(u8, Instant)>,
+    brightness: Option<u8>,
+    brightness_confirmed: Option<u8>,
+    display_details: Option<DisplayDetails>,
+    display_error: Option<String>,
+    split: bool,
+    choices: [Option<Choice>; 3],
+    previews: [Option<TextureHandle>; 3],
+    active: Option<Layout<Recent>>,
+    recent: Vec<RecentTile>,
+    recent_offset: f32,
+    move_recent: Option<CarouselMotion>,
+    crop: Option<CropDialog>,
+    next_preview: u64,
+    playback_status: PlaybackStatus,
+}
+
+impl Desktop {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        Self::with_context(&cc.egui_ctx)
+    }
+
+    fn with_context(ctx: &egui::Context) -> Self {
+        view::configure_style(ctx);
+        let logo = image::load_from_memory(include_bytes!("../../assets/branding/logo.png"))
+            .ok()
+            .map(|png| {
+                let rgba = png.to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                ctx.load_texture(
+                    "sidebar-logo",
+                    egui::ColorImage::from_rgba_unmultiplied(size, &rgba),
+                    egui::TextureOptions::LINEAR,
+                )
+            });
+        let (sender, inbox) = mpsc::channel();
+        let media_processes = Arc::new(ProcessJob::default());
+        let events = Events {
+            sender,
+            context: ctx.clone(),
+            media_processes: Arc::downgrade(&media_processes),
+        };
+        let worker = tasks::playback_worker(&events);
+        let encoder = configured_encoder();
+        let folder = encoder
+            .as_ref()
+            .and_then(|path| path.parent().map(PathBuf::from))
+            .or_else(|| settings::default_install_folder().ok());
+        Self {
+            logo,
+            page: Page::Playback,
+            toasts: Toasts::default(),
+            _media_processes: media_processes,
+            events,
+            inbox,
+            devices: Ok(Vec::new()),
+            service: ServiceState::Unavailable,
+            standalone_active: false,
+            next_refresh: Instant::now(),
+            service_busy: false,
+            folder,
+            encoder,
+            encoder_job: None,
+            worker,
+            work_busy: false,
+            pending: None,
+            read_display: false,
+            brightness_write: None,
+            brightness: None,
+            brightness_confirmed: None,
+            display_details: None,
+            display_error: None,
+            split: false,
+            choices: [None, None, None],
+            previews: [None, None, None],
+            active: None,
+            recent: cache::recent()
+                .into_iter()
+                .map(|item| RecentTile::new(ctx, item))
+                .collect(),
+            recent_offset: 0.0,
+            move_recent: None,
+            crop: None,
+            next_preview: 0,
+            playback_status: PlaybackStatus::Idle,
+        }
+    }
+
+    fn refresh(&mut self) {
+        let devices = windows::detected_models();
+        let service = match service::service_state() {
+            Ok(None) => ServiceState::Absent,
+            Ok(Some((2, _))) => ServiceState::Starting,
+            Ok(Some((3, _))) => ServiceState::Stopping,
+            Ok(Some((4, _))) => ServiceState::Running,
+            Ok(Some(_)) => ServiceState::Stopped,
+            Err(_) => ServiceState::Unavailable,
+        };
+        if devices != self.devices || service != self.service {
+            self.display_details = None;
+            self.display_error = None;
+            self.brightness = None;
+            self.brightness_confirmed = None;
+            self.brightness_write = None;
+            self.devices = devices;
+            self.service = service;
+            self.read_display = self.can_control_display();
+        }
+        self.standalone_active = windows::usbprint::PlaybackStop::is_active();
+        self.next_refresh = Instant::now() + Duration::from_secs(2);
+    }
+
+    fn can_control_display(&self) -> bool {
+        matches!(self.service, ServiceState::Absent | ServiceState::Running)
+            && self
+                .devices
+                .as_ref()
+                .is_ok_and(|devices| devices.iter().filter(|(id, _)| *id == "1021").count() == 1)
+    }
+
+    fn event(&mut self, event: Event) {
+        match event {
+            Event::PreviewDone(id, path, result) => {
+                if let Some(dialog) = &mut self.crop
+                    && dialog.id == id
+                {
+                    match result {
+                        Ok(preview) => {
+                            dialog.editor = Some(crop::Editor::new(
+                                &self.events.context,
+                                path,
+                                dialog.slot.target(),
+                                preview,
+                            ))
+                        }
+                        Err(error) => {
+                            self.crop = None;
+                            self.toasts.push(Level::Error, error);
+                        }
+                    }
+                }
+            }
+            Event::PlaybackProgress(message, fraction) => {
+                self.playback_status = PlaybackStatus::Working(message, fraction);
+            }
+            Event::PlaybackDone(result) => {
+                self.work_busy = false;
+                match result {
+                    Ok(applied) => {
+                        self.playback_status = PlaybackStatus::Playing;
+                        if let Some(error) = applied.cache_error {
+                            self.toasts.push(Level::Warning, error);
+                        }
+                        self.active = Some(applied.layout);
+                        self.recent = cache::recent()
+                            .into_iter()
+                            .map(|item| RecentTile::new(&self.events.context, item))
+                            .collect();
+                        self.recent_offset = 0.0;
+                        self.move_recent = Some(CarouselMotion::new(0.0, 0.0));
+                        self.refresh();
+                        self.read_display |=
+                            self.brightness.is_none() && self.can_control_display();
+                    }
+                    Err(error) => {
+                        self.playback_status = PlaybackStatus::Failed(error.clone());
+                        self.toasts.push(Level::Error, error);
+                    }
+                }
+            }
+            Event::DisplayDone(level, result) => {
+                self.work_busy = false;
+                if !self.can_control_display() {
+                    return;
+                }
+                match result {
+                    Ok(result) if level.is_none() => self.update_display_details(&result),
+                    Ok(result) => {
+                        self.brightness_confirmed = result.parse().ok();
+                        if self.brightness_write.is_none() {
+                            self.brightness = self.brightness_confirmed;
+                        }
+                        self.display_error = None;
+                    }
+                    Err(error) => {
+                        if self.brightness_write.is_none() {
+                            self.brightness = self.brightness_confirmed;
+                        }
+                        if level.is_some() {
+                            self.toasts.push(Level::Error, error.clone());
+                        }
+                        self.display_error = Some(error);
+                    }
+                }
+            }
+            Event::DownloadProgress(progress) => {
+                self.encoder_job = Some(EncoderJob::Downloading(Some(progress)));
+            }
+            Event::DownloadDone(result) => {
+                self.encoder_job = None;
+                self.encoder = configured_encoder();
+                self.toasts.result(result, "FFmpeg installed and selected.");
+            }
+            Event::FfmpegCheck(result) => {
+                self.encoder_job = None;
+                self.toasts
+                    .result(result, "FFmpeg is ready. libx264 is available.");
+            }
+            Event::ServiceDone { install, result } => {
+                self.service_busy = false;
+                self.refresh();
+                if matches!(&result, Err(error) if error == "Service change canceled.") {
+                    self.toasts.push(Level::Warning, "Service change canceled.");
+                } else {
+                    self.toasts.result(
+                        result,
+                        if install {
+                            "Windows service installed."
+                        } else {
+                            "Windows service uninstalled."
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    fn update_display_details(&mut self, result: &str) {
+        let mut fields = result.split('\t');
+        let Some(brightness) = fields.next().and_then(|value| value.parse::<u8>().ok()) else {
+            self.display_error =
+                Some("The display returned unreadable brightness information.".into());
+            return;
+        };
+        self.brightness_confirmed = Some(brightness);
+        if self.brightness_write.is_none() {
+            self.brightness = Some(brightness);
+        }
+        self.display_details = Some(DisplayDetails {
+            firmware: fields.next().unwrap_or("").into(),
+            app: fields.next().unwrap_or("").into(),
+        });
+        self.display_error = None;
+        if self.active.is_none() {
+            let from_device = |name: &str| {
+                let id = name.strip_prefix("RustyKanali-")?.split('.').next()?;
+                let id = u128::from_str_radix(id, 16).ok()?;
+                cache::find(id)
+            };
+            let full_or_left = fields.next().and_then(from_device);
+            let right = fields.next().and_then(from_device);
+            match (full_or_left, right) {
+                (Some(full), _) if full.target == Target::Full => {
+                    if self.choices[Slot::Full as usize].is_none() {
+                        self.store_choice(Slot::Full, Choice::Cached(full.clone()));
+                    }
+                    self.active = Some(Layout::Full(full));
+                    self.playback_status = PlaybackStatus::Playing;
+                }
+                (Some(left), Some(right))
+                    if left.target == Target::Half && right.target == Target::Half =>
+                {
+                    let untouched = self.choices.iter().all(Option::is_none) && self.crop.is_none();
+                    if !self.recent.iter().any(|tile| {
+                        matches!(&tile.layout, Layout::Split(a, b) if a.id == left.id && b.id == right.id)
+                    }) && cache::remember_split(left.id, right.id).is_ok() {
+                        self.recent = cache::recent().into_iter()
+                            .map(|layout| RecentTile::new(&self.events.context, layout)).collect();
+                    }
+                    if self.choices[Slot::Left as usize].is_none() {
+                        self.store_choice(Slot::Left, Choice::Cached(left.clone()));
+                    }
+                    if self.choices[Slot::Right as usize].is_none() {
+                        self.store_choice(Slot::Right, Choice::Cached(right.clone()));
+                    }
+                    self.active = Some(Layout::Split(left, right));
+                    self.split |= untouched;
+                    self.playback_status = PlaybackStatus::Playing;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn dispatch(&mut self) {
+        if self.work_busy || self.service_busy {
+            return;
+        }
+        let work = if let Some(layout) = self.pending.take() {
+            self.playback_status = PlaybackStatus::Working("Preparing media…".into(), None);
+            Work::Apply(Box::new(layout))
+        } else if let Some((level, deadline)) = self.brightness_write {
+            if Instant::now() < deadline {
+                self.events
+                    .context
+                    .request_repaint_after(deadline.saturating_duration_since(Instant::now()));
+                return;
+            }
+            self.brightness_write = None;
+            Work::Display(Some(level))
+        } else if std::mem::take(&mut self.read_display) {
+            Work::Display(None)
+        } else {
+            return;
+        };
+        self.work_busy = self.worker.send(work).is_ok();
+        if !self.work_busy {
+            let error = "The playback worker is unavailable.";
+            self.playback_status = PlaybackStatus::Failed(error.into());
+            self.toasts.push(Level::Error, error);
+        }
+    }
+
+    fn store_choice(&mut self, slot: Slot, choice: Choice) {
+        let index = slot as usize;
+        self.previews[index] = load_thumbnail(&self.events.context, choice.recent());
+        self.choices[index] = Some(choice);
+    }
+
+    fn select(&mut self, slot: Slot, choice: Choice) {
+        if slot == Slot::Full {
+            self.pending = Some(Layout::Full(choice.clone()));
+        }
+        self.store_choice(slot, choice);
+    }
+
+    fn split_draft(&self) -> Option<Layout<Choice>> {
+        let left = self.choices[Slot::Left as usize].as_ref()?;
+        let right = self.choices[Slot::Right as usize].as_ref()?;
+        Some(Layout::Split(left.clone(), right.clone()))
+    }
+
+    fn play_recent(&mut self, layout: Layout<Recent>) {
+        match layout {
+            Layout::Full(item) => {
+                self.split = false;
+                self.select(Slot::Full, Choice::Cached(item));
+            }
+            Layout::Split(left, right) => {
+                self.split = true;
+                self.store_choice(Slot::Left, Choice::Cached(left));
+                self.store_choice(Slot::Right, Choice::Cached(right));
+                self.pending = self.split_draft();
+            }
+        }
+    }
+    fn choose_media(&mut self, slot: Slot) {
+        let path = rfd::FileDialog::new()
+            .set_title(match slot {
+                Slot::Full => "Choose media for the cooler",
+                Slot::Left => "Choose media for side A",
+                Slot::Right => "Choose media for side B",
+            })
+            .add_filter(
+                "Local media",
+                &[
+                    "png", "jpg", "jpeg", "bmp", "gif", "mp4", "mov", "mkv", "webm", "avi",
+                ],
+            )
+            .pick_file();
+        let Some(path) = path else { return };
+        self.next_preview += 1;
+        let id = self.next_preview;
+        self.crop = Some(CropDialog {
+            id,
+            slot,
+            editor: None,
+        });
+        self.events.work(move |events| {
+            let preview = render::preview(&path, |command| events.spawn_media(command));
+            events.send(Event::PreviewDone(id, path, preview));
+        });
+    }
+
+    fn crop_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.crop else { return };
+        let result = if let Some(editor) = &mut dialog.editor {
+            editor.show(ctx)
+        } else {
+            let modal = view::editor_modal("preview-loading").show(ctx, |ui| {
+                ui.set_min_width(260.0);
+                section(ui, "Opening media…");
+                show_progress(ui, None);
+                ui.button("Cancel").clicked()
+            });
+            (modal.inner || modal.should_close()).then_some(None)
+        };
+        if let Some(result) = result {
+            let slot = dialog.slot;
+            self.crop = None;
+            if let Some(source) = result {
+                self.select(slot, Choice::Source(source));
+            }
+        }
+    }
+
+    fn settings_page(&mut self, ui: &mut egui::Ui) {
+        heading(ui, "Settings");
+        ui.add_space(12.0);
+        card(ui, |ui| self.device_card(ui));
+        card(ui, |ui| self.ffmpeg_card(ui));
+        card(ui, |ui| {
+            section(ui, "Windows service");
+            let action = self.service.action();
+            let title = match action {
+                Some(true) => "Install service",
+                Some(false) => "Uninstall service",
+                None => "Manage service",
+            };
+            if ui
+                .add_enabled(
+                    action.is_some() && !self.service_busy,
+                    egui::Button::new(title),
+                )
+                .clicked()
+                && let Some(install) = action
+            {
+                self.service_busy = true;
+                self.events.work(move |events| {
+                    events.send(Event::ServiceDone {
+                        install,
+                        result: tasks::manage_service(install),
+                    });
+                });
+            }
+        });
+    }
+
+    fn device_card(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            section(ui, "Display devices");
+            if ui.button("Refresh").clicked() {
+                self.refresh();
+                self.read_display = self.can_control_display();
+            }
+        });
+        let devices = match &self.devices {
+            Ok(devices) if !devices.is_empty() => devices,
+            Ok(_) => {
+                status_dot(ui, MUTED, "No supported TRYX display connected");
+                return;
+            }
+            Err(error) => {
+                status_dot(ui, AMBER, error);
+                return;
+            }
+        };
+        for (index, (id, model)) in devices.iter().enumerate() {
+            ui.separator();
+            status_dot(ui, GREEN, &format!("TRYX {model} connected"));
+            egui::Grid::new(("display-device", index))
+                .min_row_height(20.0)
+                .spacing(vec2(24.0, 6.0))
+                .show(ui, |ui| {
+                    detail(ui, "USB ID", &format!("391A:{}", id.to_ascii_uppercase()));
+                    detail(ui, "Connection", "USB printer interface");
+                    if *id == "1021" {
+                        detail(ui, "Resolution", "2240 × 1080");
+                        detail(
+                            ui,
+                            "Playback layouts",
+                            "Full screen and independent left / right areas",
+                        );
+                        if let Some(display) = &self.display_details {
+                            if !display.firmware.is_empty() {
+                                detail(ui, "Firmware", &display.firmware);
+                            }
+                            if !display.app.is_empty() {
+                                detail(ui, "Device app", &display.app);
+                            }
+                        }
+                    } else {
+                        detail(ui, "Playback support", "USB discovery");
+                    }
+                });
+        }
+        if devices.iter().filter(|(id, _)| *id == "1021").count() > 1 {
+            ui.label(RichText::new("Connect one PANORAMA SE for playback control.").color(AMBER));
+        }
+    }
+    fn ffmpeg_card(&mut self, ui: &mut egui::Ui) {
+        section(ui, "FFmpeg");
+        let empty = self.folder.as_deref().is_some_and(ffmpeg::folder_is_empty);
+        let location = match (&self.folder, &self.encoder) {
+            (Some(folder), _) if empty => format!("Download to {}", folder.display()),
+            (_, Some(encoder)) => format!("Using {}", encoder.display()),
+            _ => "Automatic (system PATH)".into(),
+        };
+        ui.add(Label::new(RichText::new(location).color(MUTED)).wrap());
+        ui.horizontal_wrapped(|ui| {
+            let idle = self.encoder_job.is_none();
+            if ui.add_enabled(idle, egui::Button::new("Browse…")).clicked() {
+                self.browse_encoder();
+            }
+            if ui
+                .add_enabled(idle && empty, primary("Download FFmpeg"))
+                .clicked()
+                && let Some(folder) = self.folder.clone()
+            {
+                self.encoder_job = Some(EncoderJob::Downloading(None));
+                self.events.work(move |events| {
+                    let result = ffmpeg::download(folder, |progress| {
+                        events.send(Event::DownloadProgress(progress))
+                    })
+                    .and_then(|exe| {
+                        settings::set_ffmpeg(Some(&exe)).map_err(|error| error.to_string())
+                    });
+                    events.send(Event::DownloadDone(result));
+                });
+            }
+            if ui
+                .add_enabled(idle, egui::Button::new("Test FFmpeg"))
+                .clicked()
+            {
+                self.encoder_job = Some(EncoderJob::Testing);
+                self.events
+                    .work(|events| events.send(Event::FfmpegCheck(ffmpeg::check())));
+            }
+            if ui
+                .add_enabled(idle, egui::Button::new("Use automatic"))
+                .clicked()
+            {
+                let result = settings::set_ffmpeg(None).map_err(|error| error.to_string());
+                if result.is_ok() {
+                    self.encoder = configured_encoder();
+                    self.folder = settings::default_install_folder().ok();
+                    self.toasts
+                        .push(Level::Info, "Automatic FFmpeg detection enabled.");
+                } else {
+                    self.toasts.result(result, "");
+                }
+            }
+        });
+        if let Some(EncoderJob::Downloading(progress)) = &self.encoder_job {
+            let (label, fraction) = download_progress(progress.as_ref());
+            ui.label(RichText::new(label).color(MUTED));
+            ui.add(
+                ProgressBar::new(fraction.unwrap_or(0.35))
+                    .fill(ACCENT)
+                    .animate(fraction.is_none()),
+            );
+        }
+    }
+
+    fn browse_encoder(&mut self) {
+        let mut picker = rfd::FileDialog::new().set_title("Choose an FFmpeg folder");
+        if let Some(folder) = self.folder.as_ref().filter(|folder| folder.is_dir()) {
+            picker = picker.set_directory(folder);
+        }
+        let Some(folder) = picker.pick_folder() else {
+            return;
+        };
+        let executable = [folder.join("ffmpeg.exe"), folder.join("bin/ffmpeg.exe")]
+            .into_iter()
+            .find(|candidate| candidate.is_file());
+        self.folder = Some(folder.clone());
+        if let Some(executable) = executable {
+            let result = settings::set_ffmpeg(Some(&executable)).map_err(|error| error.to_string());
+            if result.is_ok() {
+                self.encoder = Some(executable);
+            }
+            self.toasts.result(result, "FFmpeg location saved.");
+        } else if ffmpeg::folder_is_empty(&folder) {
+            self.toasts
+                .push(Level::Info, "Empty folder selected. Ready to download.");
+        } else {
+            self.toasts.push(
+                Level::Warning,
+                "Choose a folder containing FFmpeg or an empty folder for download.",
+            );
+        }
+    }
+}
+
+impl eframe::App for Desktop {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        while let Ok(event) = self.inbox.try_recv() {
+            self.event(event);
+        }
+        if Instant::now() >= self.next_refresh {
+            self.refresh();
+        }
+        ctx.request_repaint_after(self.next_refresh.saturating_duration_since(Instant::now()));
+        self.render_window(ctx);
+        self.crop_dialog(ctx);
+        self.dispatch();
+        self.toasts.show(ctx);
+    }
+}
+
+fn detail(ui: &mut egui::Ui, label: &str, value: &str) {
+    ui.label(RichText::new(label).color(MUTED));
+    ui.label(value);
+    ui.end_row();
+}
+
+fn configured_encoder() -> Option<PathBuf> {
+    settings::ffmpeg()
+        .ok()
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
+    Frame::new()
+        .fill(SURFACE)
+        .stroke(egui::Stroke::new(1.0_f32, BORDER))
+        .corner_radius(14)
+        .inner_margin(egui::Margin::symmetric(20, 14))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            content(ui);
+        });
+    ui.add_space(4.0);
+}
+
+fn heading(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).size(32.0).strong());
+}
+
+fn section(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).size(17.0).strong());
+}
+
+fn download_progress(progress: Option<&DownloadProgress>) -> (String, Option<f32>) {
+    let mib = |bytes| bytes as f64 / 1048576.0;
+    match progress {
+        None => ("Connecting to Gyan.dev…".into(), None),
+        Some(DownloadProgress::Verifying) => ("Verifying and installing FFmpeg…".into(), Some(1.0)),
+        Some(DownloadProgress::Transfer {
+            received,
+            total: None,
+        }) => (
+            format!("Downloading FFmpeg · {:.1} MiB", mib(*received)),
+            None,
+        ),
+        Some(DownloadProgress::Transfer {
+            received,
+            total: Some(total),
+        }) => {
+            let fraction = (*received as f32 / *total as f32).min(1.0);
+            (
+                format!(
+                    "Downloading FFmpeg · {:.0}% · {:.1} / {:.1} MiB",
+                    fraction * 100.0,
+                    mib(*received),
+                    mib(*total)
+                ),
+                Some(fraction),
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/desktop/app.rs"]
+mod tests;

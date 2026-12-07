@@ -1,0 +1,393 @@
+use super::*;
+
+#[test]
+fn about_opens_from_the_bottom_of_the_sidebar_and_links_to_github() {
+    let ctx = egui::Context::default();
+    let mut desktop = Desktop::with_context(&ctx);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(700.0, 510.0));
+    let mut render = |events| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| desktop.render_window(ctx),
+        )
+    };
+    let text_center = |output: &egui::FullOutput, label: &str| {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(egui::Rect::from_min_size(text.pos, text.galley.size()).center())
+                }
+                _ => None,
+            })
+            .expect("expected text in the About workflow")
+    };
+    let pointer = |pos, pressed| {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    };
+    let output = render(Vec::new());
+    let about = text_center(&output, "About");
+    assert!(about.x < 186.0 && about.y > 450.0 && about.y < 495.0);
+    let _ = render(pointer(about, true));
+    let page = render(pointer(about, false));
+    let version = text_center(&page, concat!("v", env!("CARGO_PKG_VERSION")));
+    assert!(version.x > 186.0);
+    let source = text_center(&page, "Source code on GitHub");
+    let _ = render(pointer(source, true));
+    let output = render(pointer(source, false));
+    assert!(output.platform_output.commands.iter().any(|command| {
+        matches!(command, egui::OutputCommand::OpenUrl(url) if url.url == env!("CARGO_PKG_REPOSITORY"))
+    }));
+}
+
+#[test]
+fn closing_the_desktop_exits_playback_children() {
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    let ctx = egui::Context::default();
+    let desktop = Desktop::with_context(&ctx);
+    let events = desktop.events.clone();
+    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    let mut command = Command::new(system.join("System32/WindowsPowerShell/v1.0/powershell.exe"));
+    command.creation_flags(0x0800_0000).args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Start-Sleep -Seconds 30",
+    ]);
+    let mut child = events.spawn_media(&mut command).unwrap();
+    assert!(child.try_wait().unwrap().is_none());
+    drop(desktop);
+    assert_eq!(
+        unsafe { WaitForSingleObject(child.as_raw_handle(), 5_000) },
+        0
+    );
+    child.wait().unwrap();
+    assert!(events.spawn_media(&mut command).is_err());
+}
+
+#[test]
+fn settings_page_renders_with_the_embedded_logo_and_native_widgets() {
+    let ctx = egui::Context::default();
+    let mut desktop = Desktop::with_context(&ctx);
+    assert!(desktop.logo.is_some());
+    desktop.page = Page::Settings;
+    desktop.service = ServiceState::Absent;
+    let output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(870.0, 620.0),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| desktop.settings_page(ui));
+        },
+    );
+    assert!(!output.shapes.is_empty());
+    assert_eq!(ServiceState::Absent.action(), Some(true));
+    assert_eq!(ServiceState::Running.action(), Some(false));
+    assert_eq!(ServiceState::Stopping.action(), None);
+}
+
+#[test]
+fn download_progress_tracks_bytes_and_verification() {
+    let progress = DownloadProgress::Transfer {
+        received: 1024,
+        total: Some(4096),
+    };
+    assert_eq!(download_progress(Some(&progress)).1, Some(0.25));
+    assert_eq!(
+        download_progress(Some(&DownloadProgress::Verifying)).1,
+        Some(1.0)
+    );
+    assert_eq!(download_progress(None).1, None);
+}
+
+#[test]
+fn split_edits_stay_in_the_draft_until_the_pair_is_applied() {
+    let ctx = egui::Context::default();
+    let mut desktop = Desktop::with_context(&ctx);
+    desktop.split = true;
+    let choice = |id| {
+        Choice::Cached(Recent {
+            id,
+            name: format!("Media {id}"),
+            target: Target::Half,
+            thumbnail: std::sync::Arc::from([]),
+        })
+    };
+    desktop.select(Slot::Left, choice(1));
+    assert!(desktop.pending.is_none());
+    assert!(desktop.split_draft().is_none());
+    desktop.select(Slot::Right, choice(2));
+    desktop.select(Slot::Left, choice(3));
+    assert!(desktop.pending.is_none());
+    let Some(Layout::Split(left, right)) = desktop.split_draft() else {
+        panic!("expected a complete split draft");
+    };
+    assert_eq!(left.recent().id, 3);
+    assert_eq!(right.recent().id, 2);
+
+    desktop.split = false;
+    desktop.play_recent(Layout::Split(left.recent().clone(), right.recent().clone()));
+    assert!(desktop.split);
+    assert_eq!(
+        desktop
+            .pending
+            .unwrap()
+            .items()
+            .map(|item| item.recent().id)
+            .collect::<Vec<_>>(),
+        [3, 2]
+    );
+}
+
+#[test]
+fn carousel_arrows_share_a_centerline_and_brightness_fills_available_width() {
+    fn render(width: f32, click_controls: bool) -> f32 {
+        let ctx = egui::Context::default();
+        let mut desktop = Desktop::with_context(&ctx);
+        desktop.brightness = Some(50);
+        desktop.split = true;
+        desktop.recent = (0..6)
+            .map(|id| {
+                RecentTile::new(
+                    &ctx,
+                    Layout::Full(Recent {
+                        id,
+                        name: format!("Media {id}"),
+                        target: Target::Full,
+                        thumbnail: std::sync::Arc::from([]),
+                    }),
+                )
+            })
+            .collect();
+        for (slot, id) in [(Slot::Left, 10), (Slot::Right, 11)] {
+            desktop.store_choice(
+                slot,
+                Choice::Cached(Recent {
+                    id,
+                    name: slot.label().into(),
+                    target: Target::Half,
+                    thumbnail: std::sync::Arc::from([]),
+                }),
+            );
+        }
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 804.0));
+        let input = |events| egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        let output = ctx.run(input(Vec::new()), |ctx| desktop.render_window(ctx));
+        let mut arrows: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Circle(circle)
+                    if circle.radius == 16.0 && circle.fill != egui::Color32::TRANSPARENT =>
+                {
+                    Some(circle.center)
+                }
+                _ => None,
+            })
+            .collect();
+        arrows.sort_unstable_by(|a, b| a.x.total_cmp(&b.x));
+        let [left, right] = arrows.as_slice() else {
+            panic!("expected two carousel arrows")
+        };
+        assert!((left.y - right.y).abs() < 1.0);
+        assert!(right.x < width - 18.0 && right.x - left.x > 300.0);
+        let fill = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.fill == ACCENT && rect.rect.height() == 4.0 => {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .expect("expected the brightness rail");
+        if click_controls {
+            let mut click = |position| {
+                for pressed in [true, false] {
+                    let _ = ctx.run(
+                        input(vec![
+                            egui::Event::PointerMoved(position),
+                            egui::Event::PointerButton {
+                                pos: position,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ]),
+                        |ctx| desktop.render_window(ctx),
+                    );
+                }
+            };
+            click(egui::pos2(
+                fill.left() + fill.width() * 1.5,
+                fill.center().y,
+            ));
+            click(*right);
+            assert!(desktop.brightness.unwrap() > 60);
+            assert!(desktop.move_recent.is_some());
+        }
+        fill.width()
+    }
+
+    let compact = render(700.0, false);
+    let wide = render(1056.0, true);
+    assert!(wide > compact + 150.0);
+}
+
+#[test]
+fn top_bar_keeps_playback_progress_left_of_the_service_status() {
+    let ctx = egui::Context::default();
+    let mut desktop = Desktop::with_context(&ctx);
+    desktop.page = Page::Settings;
+    desktop.service = ServiceState::Running;
+    desktop.playback_status = PlaybackStatus::Working("Encoding media…".into(), Some(0.5));
+    let output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(700.0, 510.0),
+            )),
+            ..Default::default()
+        },
+        |ctx| desktop.render_window(ctx),
+    );
+    let text_position = |text: &str| {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(shape) if shape.galley.text() == text => Some(shape.pos),
+                _ => None,
+            })
+            .expect("expected status text")
+    };
+    let playback = text_position("Encoding media…  50%");
+    let service = text_position("Service running");
+    assert!(playback.x > 186.0 && service.x > 550.0);
+    assert!(playback.y < service.y && service.y < 54.0);
+    assert!(output.shapes.iter().any(|shape| matches!(
+        &shape.shape, egui::Shape::Rect(rect) if rect.fill == ACCENT && rect.rect.height() == 3.0
+            && rect.rect.top() < 54.0 && rect.rect.right() < service.x
+    )));
+}
+
+#[test]
+fn crop_dialog_keeps_done_visible_at_the_right_and_confirms_the_selection() {
+    let ctx = egui::Context::default();
+    let _desktop = Desktop::with_context(&ctx);
+    let mut editor = crop::Editor::new(
+        &ctx,
+        PathBuf::from("Media.png"),
+        Target::Half,
+        render::Preview {
+            image: image::RgbaImage::new(480, 270),
+            duration: None,
+        },
+    );
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(700.0, 510.0));
+    let input = |events| egui::RawInput {
+        screen_rect: Some(screen),
+        events,
+        ..Default::default()
+    };
+    let _ = ctx.run(input(Vec::new()), |ctx| {
+        editor.show(ctx);
+    });
+    let output = ctx.run(input(Vec::new()), |ctx| {
+        editor.show(ctx);
+    });
+    let button = |label: &str| {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(egui::Rect::from_min_size(text.pos, text.galley.size()).center())
+                }
+                _ => None,
+            })
+            .expect("expected crop control")
+    };
+    let done = button("Done");
+    let cancel = button("Cancel");
+    assert!(done.x > cancel.x + 55.0 && done.x > 525.0);
+    assert!(done.y > 400.0 && done.y < 486.0);
+    assert!(button("Crop media").y > 24.0);
+    let crop_center = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect)
+                if rect.stroke.color == egui::Color32::from_white_alpha(175) =>
+            {
+                Some(rect.rect.center())
+            }
+            _ => None,
+        })
+        .expect("expected the crop outline");
+    let moved = crop_center + vec2(45.0, 0.0);
+    for event in [
+        egui::Event::PointerButton {
+            pos: crop_center,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+        egui::Event::PointerMoved(moved),
+        egui::Event::PointerButton {
+            pos: moved,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ] {
+        let _ = ctx.run(input(vec![event]), |ctx| {
+            editor.show(ctx);
+        });
+    }
+    let mut result = None;
+    for pressed in [true, false] {
+        let _ = ctx.run(
+            input(vec![
+                egui::Event::PointerMoved(done),
+                egui::Event::PointerButton {
+                    pos: done,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]),
+            |ctx| result = editor.show(ctx),
+        );
+    }
+    let Some(Some(source)) = result else {
+        panic!("expected Done to confirm the crop")
+    };
+    assert_eq!(source.recent.target, Target::Half);
+    assert!(source.crop.unwrap().left > 2_500);
+}
