@@ -120,6 +120,8 @@ The Windows workflow builds and tests `main` and pull requests. A version tag bu
 
 For a connection or playback problem, include the app version from **About**, the model and USB ID from **Settings → Display devices**, the firmware version if shown, and the error text. [Open a GitHub issue](https://github.com/NATroutter/RustyKanali/issues/new).
 
+If Windows reports a USB descriptor failure (Code 43), it sees a device on the port but cannot identify it. Shut down the PC, switch off the power supply, then restore power and check **Settings → Display devices** again. RustyKanali keeps a USB read pending during Panorama playback to reduce idle-link drops reported for these displays. [Panorama USB disconnect investigation](https://github.com/DXVSI/Tryx-Linux-GUI/issues/28)
+
 <details>
 <summary>PANORAMA SE (391A:1021) hardware verification</summary>
 

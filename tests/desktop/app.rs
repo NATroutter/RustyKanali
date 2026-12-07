@@ -126,6 +126,35 @@ fn settings_page_renders_with_the_embedded_logo_and_native_widgets() {
 }
 
 #[test]
+fn display_descriptor_failure_is_shown_in_settings_and_the_top_bar() {
+    let ctx = egui::Context::default();
+    let mut desktop = Desktop::with_context(&ctx);
+    desktop.page = Page::Settings;
+    desktop.service = ServiceState::Running;
+    desktop.devices = Err(windows::DESCRIPTOR_FAILURE.into());
+    assert!(!desktop.can_control_display());
+
+    let output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(1000.0, 800.0),
+            )),
+            ..Default::default()
+        },
+        |ctx| desktop.render_window(ctx),
+    );
+    let has_text = |label| {
+        output.shapes.iter().any(
+            |shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label),
+        )
+    };
+    assert!(has_text("Display USB error"));
+    assert!(has_text(windows::DESCRIPTOR_FAILURE));
+    assert!(!has_text("No supported TRYX display connected"));
+}
+
+#[test]
 fn settings_switch_only_handles_pointer_clicks_on_the_control() {
     let ctx = egui::Context::default();
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(430.0, 130.0));

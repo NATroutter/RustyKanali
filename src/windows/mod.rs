@@ -1,6 +1,8 @@
 pub mod service;
 pub mod shortcut;
+mod usb_diagnostics;
 pub mod usbprint;
+pub use usb_diagnostics::DESCRIPTOR_FAILURE;
 
 use crate::playback::media::Format;
 use std::ptr;
@@ -128,6 +130,9 @@ pub fn detected_displays() -> Result<Vec<DetectedDisplay>, String> {
         .into_iter()
         .map(|(id, model, _, path)| (id, model, path))
         .collect();
+    if devices.is_empty() && usb_diagnostics::descriptor_failed_on_display_port() {
+        return Err(DESCRIPTOR_FAILURE.into());
+    }
     devices.sort_unstable();
     devices.dedup();
     Ok(devices)

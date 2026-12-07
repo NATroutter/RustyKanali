@@ -1,3 +1,4 @@
+use crate::windows;
 use eframe::egui::{
     self, Align, Align2, Color32, CursorIcon, FontId, Frame, Image, Pos2, Rect, Response, RichText,
     ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2, pos2, vec2,
@@ -225,7 +226,14 @@ impl Desktop {
             service_color,
         );
 
+        let usb_error = self
+            .devices
+            .as_ref()
+            .err()
+            .filter(|error| error.as_str() == windows::DESCRIPTOR_FAILURE);
         let (color, message) = match &self.playback_status {
+            PlaybackStatus::Working(_, _) => (ACCENT, "Processing media".into()),
+            _ if usb_error.is_some() => (AMBER, "Display USB error".into()),
             PlaybackStatus::Idle => (MUTED, "Playback idle".into()),
             PlaybackStatus::Playing if !self.can_control_display() => {
                 (AMBER, "Display unavailable".into())
@@ -237,7 +245,6 @@ impl Desktop {
                     |layout| format!("Playing · {}", layout_name(layout)),
                 ),
             ),
-            PlaybackStatus::Working(_, _) => (ACCENT, "Processing media".into()),
             PlaybackStatus::Recovering(_) => (AMBER, "Reconnecting display".into()),
             PlaybackStatus::Failed(_) => (AMBER, "Playback failed".into()),
         };
@@ -248,10 +255,12 @@ impl Desktop {
         );
         painter.circle_filled(pos2(status.left() + 4.0, bar.center().y), 3.5, color);
         paint_label(ui, line, &message, 13.0);
-        let mut tooltip = match &self.playback_status {
-            PlaybackStatus::Failed(detail)
-            | PlaybackStatus::Recovering(detail)
-            | PlaybackStatus::Working(detail, _) => detail.clone(),
+        let mut tooltip = match (&self.playback_status, usb_error) {
+            (PlaybackStatus::Working(detail, _), _) => detail.clone(),
+            (_, Some(error)) => error.clone(),
+            (PlaybackStatus::Failed(detail) | PlaybackStatus::Recovering(detail), _) => {
+                detail.clone()
+            }
             _ => message,
         };
         if self.work_busy && self.pending.is_some() {

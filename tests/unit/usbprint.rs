@@ -76,3 +76,65 @@ fn candidate_selection_skips_failures_and_rejects_multiple_verified_displays() {
         Err("USB identity mismatch".into())
     );
 }
+
+#[test]
+fn panorama_read_stays_armed_between_requests_and_keepalive() {
+    use std::io::Write;
+
+    let pipe = format!(r"\\.\pipe\RustyKanali.UsbReadTest.{}", std::process::id());
+    let mut device = super::super::service::server(&pipe).unwrap();
+    let path: Vec<u16> = pipe.encode_utf16().chain([0]).collect();
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            0x0010_0083,
+            0,
+            ptr::null(),
+            3,
+            0x4011_0000, // Overlapped I/O with security identification.
+            ptr::null_mut(),
+        )
+    };
+    assert_ne!(handle as isize, -1, "{}", io::Error::last_os_error());
+    let mut session = Session {
+        device: Arc::new(unsafe { OwnedHandle::from_raw_handle(handle) }),
+        input: None,
+        buffer: Vec::new(),
+        track: 21,
+        id: "1021",
+        key: String::new(),
+        format: Format::Panorama,
+        info: DeviceInfo::default(),
+        ping: None,
+    };
+    let mut info = Vec::new();
+    put_message(&mut info, 4, b"PASE");
+    device.write_all(&request(1, 21, 500, &info)).unwrap();
+    assert!(
+        session
+            .exchange(
+                Query::DeviceInfo.request(21),
+                |payload| verify_device_reply("1021", 21, payload)
+            )
+            .is_ok()
+    );
+    let armed = |session: &Session| {
+        let input = session.input.as_ref().unwrap();
+        assert!(input.pending);
+        input._event.as_raw_handle()
+    };
+    let input_event = armed(&session);
+    session.keepalive(None, 0, || true, || {}).unwrap();
+    assert_eq!(armed(&session), input_event);
+    assert!(
+        session
+            .exchange_optional(
+                Query::DeviceInfo.request(22),
+                Duration::from_millis(30),
+                |payload| { verify_device_reply("1021", 22, payload) }
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(armed(&session), input_event);
+}

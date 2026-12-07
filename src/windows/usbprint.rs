@@ -4,6 +4,7 @@ use std::ffi::c_void;
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::ptr;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -13,6 +14,7 @@ pub const MAX_DISPLAY_KEY: usize = 370;
 pub const TRANSFER_TIMEOUT: &str = "USB transfer timed out";
 const FRAME_HEADER: usize = 8;
 const READ_SIZE: usize = 16 * 1024;
+const EMPTY_READ_RETRY: Duration = Duration::from_millis(20);
 const ERROR_IO_PENDING: i32 = 997;
 const WAIT_TIMEOUT: i32 = 258;
 
@@ -168,16 +170,16 @@ impl PlaybackStop {
 }
 
 // The buffer and OVERLAPPED live until completion, including after cancellation.
-struct Operation<'a> {
-    device: &'a OwnedHandle,
+struct Operation {
+    device: Arc<OwnedHandle>,
     _event: OwnedHandle,
     state: Box<Overlapped>,
     buffer: Vec<u8>,
     pending: bool,
 }
 
-impl<'a> Operation<'a> {
-    fn new(device: &'a OwnedHandle, buffer: Vec<u8>) -> io::Result<Self> {
+impl Operation {
+    fn new(device: &Arc<OwnedHandle>, buffer: Vec<u8>) -> io::Result<Self> {
         let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
         if event.is_null() {
             return Err(io::Error::last_os_error());
@@ -191,7 +193,7 @@ impl<'a> Operation<'a> {
             event: event.as_raw_handle(),
         });
         Ok(Self {
-            device,
+            device: Arc::clone(device),
             _event: event,
             state,
             buffer,
@@ -258,7 +260,7 @@ impl<'a> Operation<'a> {
     }
 }
 
-impl Drop for Operation<'_> {
+impl Drop for Operation {
     fn drop(&mut self) {
         if self.pending {
             let mut count = 0;
@@ -271,7 +273,8 @@ impl Drop for Operation<'_> {
 }
 
 pub struct Session {
-    device: OwnedHandle,
+    device: Arc<OwnedHandle>,
+    input: Option<Operation>,
     buffer: Vec<u8>,
     track: u64,
     pub id: &'static str,
@@ -331,7 +334,7 @@ impl Session {
                 "opening USB printer interface failed: {error}.{hint}"
             ));
         }
-        let device = unsafe { OwnedHandle::from_raw_handle(handle) };
+        let device = Arc::new(unsafe { OwnedHandle::from_raw_handle(handle) });
         let track = (SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| e.to_string())?
@@ -339,6 +342,7 @@ impl Session {
             .max(1);
         let mut session = Self {
             device,
+            input: None,
             buffer: Vec::new(),
             track,
             id,
@@ -400,6 +404,16 @@ impl Session {
         )
     }
 
+    fn take_input(&mut self) -> Result<Operation, String> {
+        if let Some(input) = self.input.take() {
+            return Ok(input);
+        }
+        let mut input =
+            Operation::new(&self.device, vec![0; READ_SIZE]).map_err(|e| e.to_string())?;
+        start_read(&mut input)?;
+        Ok(input)
+    }
+
     pub fn keepalive(
         &mut self,
         seconds: Option<u32>,
@@ -418,11 +432,8 @@ impl Session {
         let frame = crate::playback::protocol::request(0, 0, 10, b"\x0a\x06hello?");
         let stop = seconds.map(|seconds| Instant::now() + Duration::from_secs(u64::from(seconds)));
         let close = stop.map(|stop| stop + Duration::from_secs(u64::from(pause_seconds)));
-        let mut input =
-            Operation::new(&self.device, vec![0; READ_SIZE]).map_err(|e| e.to_string())?;
-        input
-            .start(true)
-            .map_err(|e| format!("keepalive ReadFile submission: {e}"))?;
+        let continuous = self.format == Format::Panorama;
+        let mut input = self.take_input()?;
         match seconds {
             Some(seconds) => {
                 crate::desktop::notice(format_args!("USB Ping only for {seconds} seconds"))
@@ -458,6 +469,7 @@ impl Session {
                             return Err("keepalive received too much data".into());
                         }
                         self.buffer.extend_from_slice(&input.buffer[..count]);
+                        start_read(&mut input)?;
                         while let Some(size) = complete_frame_size(&self.buffer)? {
                             let response = crate::playback::protocol::check_periodic_response(
                                 &self.buffer[FRAME_HEADER..size],
@@ -471,11 +483,12 @@ impl Session {
                             }
                             self.buffer.drain(..size);
                         }
-                        input = Operation::new(&self.device, vec![0; READ_SIZE])
-                            .map_err(|e| e.to_string())?;
-                        input
-                            .start(true)
-                            .map_err(|e| format!("keepalive ReadFile submission: {e}"))?;
+                    }
+                    Ok(0) if continuous => {
+                        std::thread::sleep(
+                            EMPTY_READ_RETRY.min(tick.saturating_duration_since(Instant::now())),
+                        );
+                        start_read(&mut input)?;
                     }
                     Ok(_) => return Err("keepalive received an invalid read length".into()),
                     Err(error) if error.kind() == io::ErrorKind::TimedOut => {
@@ -488,7 +501,7 @@ impl Session {
                 }
             }
         }
-        drop(input);
+        self.input = continuous.then_some(input);
         crate::desktop::notice(format_args!(
             "Keepalive stopped after {sent} USB Ping writes"
         ));
@@ -520,14 +533,11 @@ impl Session {
         allow_silence: bool,
         mut parse: impl FnMut(&[u8]) -> Result<Option<T>, String>,
     ) -> Result<Option<T>, String> {
-        let device = &self.device;
-        let buffer = &mut self.buffer;
+        let continuous = self.format == Format::Panorama;
         let deadline = Instant::now() + timeout;
-        let mut input = Operation::new(device, vec![0; READ_SIZE]).map_err(|e| e.to_string())?;
-        let mut output = Operation::new(device, frame).map_err(|e| e.to_string())?;
-        input
-            .start(true)
-            .map_err(|e| format!("ReadFile submission failed: {e}"))?;
+        let mut input = self.take_input()?;
+        let buffer = &mut self.buffer;
+        let mut output = Operation::new(&self.device, frame).map_err(|e| e.to_string())?;
         send(&mut output, deadline)?;
         let written = output.buffer.len();
 
@@ -535,20 +545,19 @@ impl Session {
         loop {
             let count = match input.finish(deadline) {
                 Ok(count) => count,
-                Err(error)
-                    if allow_silence
-                        && error.kind() == io::ErrorKind::TimedOut
-                        && buffer.is_empty() =>
-                {
-                    return Ok(None);
-                }
                 Err(error) => {
+                    if error.kind() == io::ErrorKind::TimedOut {
+                        self.input = continuous.then_some(input);
+                        if allow_silence && buffer.is_empty() {
+                            return Ok(None);
+                        }
+                    }
                     return Err(format!(
                         "ReadFile completion failed after writing {written} bytes and receiving {received}: {error}"
                     ));
                 }
             };
-            if count == 0 || count > input.buffer.len() {
+            if count > input.buffer.len() || (count == 0 && !continuous) {
                 return Err(format!("unexpected USB read length {count}"));
             }
             received += count;
@@ -556,15 +565,26 @@ impl Session {
                 return Err("USB response exceeded the transaction byte limit".into());
             }
             buffer.extend_from_slice(&input.buffer[..count]);
+            if continuous {
+                if count == 0 {
+                    std::thread::sleep(
+                        EMPTY_READ_RETRY.min(deadline.saturating_duration_since(Instant::now())),
+                    );
+                }
+                // Panorama firmware can lose the USB link when polling stops between requests.
+                start_read(&mut input)?;
+            }
             while let Some(frame_size) = complete_frame_size(buffer)? {
                 let result = parse(&buffer[FRAME_HEADER..frame_size])?;
                 buffer.drain(..frame_size);
                 if let Some(lines) = result {
+                    self.input = continuous.then_some(input);
                     return Ok(Some(lines));
                 }
             }
 
             if Instant::now() >= deadline {
+                self.input = continuous.then_some(input);
                 if allow_silence && buffer.is_empty() {
                     return Ok(None);
                 }
@@ -572,10 +592,9 @@ impl Session {
                     "response deadline expired after receiving {received} bytes"
                 ));
             }
-            input = Operation::new(device, vec![0; READ_SIZE]).map_err(|e| e.to_string())?;
-            input
-                .start(true)
-                .map_err(|e| format!("ReadFile submission failed: {e}"))?;
+            if !continuous {
+                start_read(&mut input)?;
+            }
         }
     }
 }
@@ -583,7 +602,11 @@ impl Session {
 type DisplayCandidate = (&'static str, Format, Vec<u16>, String);
 
 fn display_candidates(selection: Option<&str>) -> Result<Vec<DisplayCandidate>, String> {
-    let mut candidates: Vec<_> = super::display_interfaces()?
+    let interfaces = super::display_interfaces()?;
+    if interfaces.is_empty() && super::usb_diagnostics::descriptor_failed_on_display_port() {
+        return Err(super::DESCRIPTOR_FAILURE.into());
+    }
+    let mut candidates: Vec<_> = interfaces
         .into_iter()
         .filter_map(|(id, _, format, path)| {
             let key = String::from_utf16(path.strip_suffix(&[0])?)
@@ -708,7 +731,13 @@ fn verify_system_reply(
 #[path = "../../tests/unit/usbprint.rs"]
 mod tests;
 
-fn send(output: &mut Operation<'_>, deadline: Instant) -> Result<(), String> {
+fn start_read(input: &mut Operation) -> Result<(), String> {
+    input
+        .start(true)
+        .map_err(|e| format!("ReadFile submission failed: {e}"))
+}
+
+fn send(output: &mut Operation, deadline: Instant) -> Result<(), String> {
     output
         .start(false)
         .map_err(|e| format!("WriteFile submission failed: {e}"))?;

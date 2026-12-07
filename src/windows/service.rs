@@ -645,7 +645,7 @@ fn stop_service(handle: &ScHandle) -> Result<(), String> {
         if Instant::now() >= deadline {
             return Err("The service is still stopping. Try again after playback finishes.".into());
         }
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(TICK);
     }
     Ok(())
 }
@@ -787,7 +787,7 @@ pub fn stop_playback() -> Result<(), String> {
     }
 }
 
-fn server(name: &str) -> io::Result<File> {
+pub(super) fn server(name: &str) -> io::Result<File> {
     let mut descriptor = null_mut();
     // Interactive users can exchange bytes on this local pipe. They cannot
     // create another instance. The service never accepts paths or executables.
@@ -845,7 +845,11 @@ pub(crate) enum Action {
 fn serve(restore_on_install: bool) -> io::Result<()> {
     let mut pipe = server(PIPE)?;
     let (send, receive) = mpsc::sync_channel(1);
-    let worker = std::thread::spawn(move || playback(receive, true, restore_on_install, stopping));
+    let (finished, completed) = mpsc::sync_channel(1);
+    let worker = std::thread::spawn(move || {
+        playback(receive, true, restore_on_install, stopping);
+        let _ = finished.send(());
+    });
     report(4, 0, 0);
     let result = (|| {
         while !stopping() {
@@ -873,7 +877,9 @@ fn serve(restore_on_install: bool) -> io::Result<()> {
     while !worker.is_finished() {
         report(3, 0, progress);
         progress += 1;
-        std::thread::sleep(Duration::from_secs(1));
+        if completed.recv_timeout(Duration::from_secs(1)) != Err(mpsc::RecvTimeoutError::Timeout) {
+            break;
+        }
     }
     worker
         .join()
