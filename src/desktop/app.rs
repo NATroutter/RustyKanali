@@ -454,16 +454,22 @@ impl Desktop {
     }
 
     fn select(&mut self, slot: Slot, choice: Choice) {
-        if slot == Slot::Full {
-            self.pending = Some(Layout::Full(choice.clone()));
-        }
         self.store_choice(slot, choice);
+        self.queue_layout(slot != Slot::Full);
     }
 
-    fn split_draft(&self) -> Option<Layout<Choice>> {
-        let left = self.choices[Slot::Left as usize].as_ref()?;
-        let right = self.choices[Slot::Right as usize].as_ref()?;
-        Some(Layout::Split(left.clone(), right.clone()))
+    fn queue_layout(&mut self, split: bool) {
+        let selection = if split {
+            self.choices[Slot::Left as usize]
+                .clone()
+                .zip(self.choices[Slot::Right as usize].clone())
+                .map(|(left, right)| Layout::Split(left, right))
+        } else {
+            self.choices[Slot::Full as usize].clone().map(Layout::Full)
+        };
+        if let Some(layout) = selection {
+            self.pending = Some(layout);
+        }
     }
 
     fn play_recent(&mut self, layout: Layout<Recent>) {
@@ -476,7 +482,7 @@ impl Desktop {
                 self.split = true;
                 self.store_choice(Slot::Left, Choice::Cached(left));
                 self.store_choice(Slot::Right, Choice::Cached(right));
-                self.pending = self.split_draft();
+                self.queue_layout(true);
             }
         }
         // The Display card is laid out before Recent media.
@@ -742,8 +748,8 @@ fn configured_encoder() -> Option<PathBuf> {
         .filter(|path| path.is_absolute())
 }
 
-fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) -> egui::Response {
-    let response = Frame::new()
+fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
+    Frame::new()
         .fill(SURFACE)
         .stroke(egui::Stroke::new(1.0_f32, BORDER))
         .corner_radius(14)
@@ -751,10 +757,8 @@ fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) -> egui::Respons
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             content(ui);
-        })
-        .response;
+        });
     ui.add_space(4.0);
-    response
 }
 
 fn heading(ui: &mut egui::Ui, text: &str) {

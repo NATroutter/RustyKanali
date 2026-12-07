@@ -28,7 +28,7 @@ You need Windows x64, a TRYX PANORAMA SE with USB ID `391A:1021`, and FFmpeg wit
 1. Open `RustyKanali.exe` from [Releases](https://github.com/NATroutter/RustyKanali/releases) or [build it from source](#build-from-source).
 2. In **Settings → FFmpeg → Browse**, select the folder containing `ffmpeg.exe`. To install FFmpeg through the app, select an empty folder and click **Download FFmpeg**.
 3. In **Playback**, choose **Full screen** or **Split screen**. Select media, adjust the crop or choose **Fit to frame**, then click **Done**.
-4. For split playback, choose media for both **Side A** and **Side B**, then click **Apply split**. Click a thumbnail or split preset in **Recent media** to apply it again.
+4. For split playback, choose media for both **Side A** and **Side B**. Once both sides are selected, changing either side applies the pair automatically. Switching to a mode with a complete selection applies that selection too. Click a thumbnail or split preset in **Recent media** to apply it again.
 
 Processing progress appears at the bottom of the **Display** card. Playback status appears on the left of the top bar and service status on the right. **Settings → Display devices** shows the connected model, USB ID, supported layouts, firmware, and device app version when available.
 

@@ -122,7 +122,7 @@ fn download_progress_tracks_bytes_and_verification() {
 }
 
 #[test]
-fn split_edits_stay_in_the_draft_until_the_pair_is_applied() {
+fn split_edits_apply_automatically_once_both_sides_are_selected() {
     let ctx = egui::Context::default();
     let mut desktop = Desktop::with_context(&ctx);
     desktop.split = true;
@@ -136,12 +136,16 @@ fn split_edits_stay_in_the_draft_until_the_pair_is_applied() {
     };
     desktop.select(Slot::Left, choice(1));
     assert!(desktop.pending.is_none());
-    assert!(desktop.split_draft().is_none());
     desktop.select(Slot::Right, choice(2));
+    let Some(Layout::Split(left, right)) = desktop.pending.take() else {
+        panic!("expected both sides to apply as soon as the pair was complete");
+    };
+    assert_eq!(left.recent().id, 1);
+    assert_eq!(right.recent().id, 2);
+
     desktop.select(Slot::Left, choice(3));
-    assert!(desktop.pending.is_none());
-    let Some(Layout::Split(left, right)) = desktop.split_draft() else {
-        panic!("expected a complete split draft");
+    let Some(Layout::Split(left, right)) = desktop.pending.take() else {
+        panic!("expected the updated side to apply with the existing side");
     };
     assert_eq!(left.recent().id, 3);
     assert_eq!(right.recent().id, 2);
@@ -329,7 +333,7 @@ fn recent_tiles_replace_display_previews_and_switch_modes_on_click() {
     let split_view = render(pointer(split, false));
     let left = text(&split_view, "Left.png", 360.0).expect("left slot updated in the click frame");
     assert!(text(&split_view, "Right.png", 360.0).is_some());
-    assert!(text(&split_view, "Apply split", 410.0).is_some());
+    assert!(text(&split_view, "Apply split", 410.0).is_none());
     assert!(text(&split_view, "Previous.png", 360.0).is_none());
     for label in ["Replace", "Side A", "Side B"] {
         assert!(text(&split_view, label, 410.0).is_none());
@@ -349,8 +353,14 @@ fn recent_tiles_replace_display_previews_and_switch_modes_on_click() {
     let full_view = render(pointer(full, false));
     assert!(text(&full_view, "New.png", 360.0).is_some());
     assert!(text(&full_view, "Apply split", 410.0).is_none());
-    assert!(!desktop.split);
-    assert!(matches!(desktop.pending, Some(Layout::Full(item)) if item.recent().id == 4));
+    let tab = text(&full_view, "Split screen", 200.0).unwrap();
+    let _ = render(pointer(tab, true));
+    let switched = render(pointer(tab, false));
+    assert!(text(&switched, "Left.png", 360.0).is_some());
+    assert!(desktop.split);
+    assert!(
+        matches!(desktop.pending, Some(Layout::Split(left, right)) if left.recent().id == 2 && right.recent().id == 3)
+    );
 }
 
 #[test]
@@ -379,7 +389,7 @@ fn processing_progress_is_at_the_bottom_of_the_display_card() {
             })
             .expect("expected status text")
     };
-    let playback = text_position(&output, "Encoding media… · 50%");
+    let playback = text_position(&output, "Processing media");
     let service = text_position(&output, "Service · Running");
     assert!(playback.x > 186.0 && service.x > 550.0);
     assert!((playback.y - service.y).abs() < 1.0 && service.y < 54.0);
@@ -416,17 +426,21 @@ fn processing_progress_is_at_the_bottom_of_the_display_card() {
             .find_map(|shape| match &shape.shape {
                 egui::Shape::Rect(rect)
                     if rect.fill == ACCENT
-                        && rect.rect.height() == 4.0
-                        && rect.rect.top() >= display.bottom() - 11.0
-                        && rect.rect.bottom() <= display.bottom() - 5.0 =>
+                        && rect.rect.height() == 6.0
+                        && rect.rect.top() >= display.bottom() - 44.0
+                        && rect.rect.bottom() <= display.bottom() - 23.0 =>
                 {
                     Some(rect.rect)
                 }
                 _ => None,
             })
-            .expect("expected the progress bar in the Display card's bottom padding")
+            .expect("expected the progress bar inside the existing media preview")
     };
-    assert!(progress(&output, display).top() > slot.bottom());
+    let track = progress(&output, display);
+    let label = text_position(&output, "Encoding media…");
+    let percentage = text_position(&output, "50%");
+    assert!(slot.contains(label) && slot.contains(percentage) && slot.contains_rect(track));
+    assert!(label.y < track.top() && percentage.x > label.x);
     assert!(!output.shapes.iter().any(|shape| matches!(
         &shape.shape, egui::Shape::Rect(rect) if rect.fill == ACCENT && rect.rect.top() < 54.0
             && rect.rect.left() > 186.0
@@ -446,10 +460,9 @@ fn processing_progress_is_at_the_bottom_of_the_display_card() {
         |ctx| desktop.render_window(ctx),
     );
     let split_display = display_card(&split);
-    let action = text_position(&split, "Apply split");
-    assert!(split_display.bottom() - action.y < 43.0);
-    assert!(progress(&split, split_display).top() > action.y);
-    assert!(text_position(&split, "Applying media…").y < 54.0);
+    assert!((split_display.bottom() - display.bottom()).abs() < 1.0);
+    let label = text_position(&split, "Applying media…");
+    assert!(split_display.contains(label) && label.y < progress(&split, split_display).top());
     assert!(text_position(&split, "Service · Standalone").x > 550.0);
 }
 

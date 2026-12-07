@@ -203,13 +203,7 @@ impl Desktop {
                     |layout| format!("Playing · {}", layout_name(layout)),
                 ),
             ),
-            PlaybackStatus::Working(message, fraction) => (
-                ACCENT,
-                match fraction {
-                    Some(value) => format!("{message} · {:.0}%", value * 100.0),
-                    None => message.clone(),
-                },
-            ),
+            PlaybackStatus::Working(_, _) => (ACCENT, "Processing media".into()),
             PlaybackStatus::Failed(_) => (AMBER, "Playback failed".into()),
         };
         let status = Rect::from_min_max(bar.min, pos2(service.left() - 30.0, bar.bottom()));
@@ -220,7 +214,7 @@ impl Desktop {
         painter.circle_filled(pos2(status.left() + 4.0, bar.center().y), 3.5, color);
         paint_label(ui, line, &message, 13.0);
         let mut tooltip = match &self.playback_status {
-            PlaybackStatus::Failed(detail) => detail.clone(),
+            PlaybackStatus::Failed(detail) | PlaybackStatus::Working(detail, _) => detail.clone(),
             _ => message,
         };
         if self.work_busy && self.pending.is_some() {
@@ -233,50 +227,37 @@ impl Desktop {
     fn playback_page(&mut self, ui: &mut Ui) {
         heading(ui, "Playback");
         ui.add_space(4.0);
-        let display = card(ui, |ui| {
+        card(ui, |ui| {
+            let previous_mode = self.split;
             ui.horizontal(|ui| {
                 section(ui, "Display");
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     segmented(ui, 225.0, ["Full screen", "Split screen"], &mut self.split);
                 });
             });
+            if self.split != previous_mode {
+                self.queue_layout(self.split);
+            }
             ui.add_space(4.0);
             let height = (ui.available_width() * 0.19).clamp(116.0, 158.0);
-            if self.split {
+            let media = if self.split {
                 ui.columns(2, |columns| {
-                    self.media_slot(&mut columns[0], Slot::Left, height);
-                    self.media_slot(&mut columns[1], Slot::Right, height);
-                });
-                ui.allocate_ui_with_layout(
-                    vec2(ui.available_width(), 36.0),
-                    egui::Layout::right_to_left(Align::Center),
-                    |ui| {
-                        let draft = self.split_draft();
-                        if ui
-                            .add_enabled(draft.is_some(), primary("Apply split"))
-                            .clicked()
-                        {
-                            self.pending = draft;
-                        }
-                    },
-                );
+                    let left = self.media_slot(&mut columns[0], Slot::Left, height);
+                    let right = self.media_slot(&mut columns[1], Slot::Right, height);
+                    left.union(right)
+                })
             } else {
-                self.media_slot(ui, Slot::Full, height);
+                self.media_slot(ui, Slot::Full, height)
+            };
+            if let PlaybackStatus::Working(message, fraction) = &self.playback_status {
+                media_progress(ui, media, message, *fraction);
             }
         });
-        if let PlaybackStatus::Working(_, fraction) = &self.playback_status {
-            // Paint within the card's existing bottom padding so progress adds no layout height.
-            let track = Rect::from_min_max(
-                display.rect.left_bottom() + vec2(21.0, -10.0),
-                display.rect.right_bottom() - vec2(21.0, 6.0),
-            );
-            paint_progress(ui, track, *fraction);
-        }
         card(ui, |ui| self.brightness_control(ui));
         card(ui, |ui| self.recent_card(ui));
     }
 
-    fn media_slot(&mut self, ui: &mut Ui, slot: Slot, height: f32) {
+    fn media_slot(&mut self, ui: &mut Ui, slot: Slot, height: f32) -> Rect {
         let index = slot as usize;
         let name = self.choices[index]
             .as_ref()
@@ -302,23 +283,26 @@ impl Desktop {
         if let Some(texture) = &self.previews[index] {
             paint_photo(ui, rect.shrink(5.0), texture, true);
         }
+        let processing = matches!(self.playback_status, PlaybackStatus::Working(_, _));
         if let Some(name) = name {
-            let footer = Rect::from_min_max(
-                pos2(rect.left() + 1.0, rect.bottom() - 34.0),
-                rect.max - vec2(1.0, 1.0),
-            );
-            let rounding = egui::CornerRadius {
-                nw: 0,
-                ne: 0,
-                ..9.into()
-            };
-            p.rect_filled(footer, rounding, Color32::from_black_alpha(212));
-            paint_label(ui, footer.shrink2(vec2(12.0, 5.0)), name, 14.0);
+            if !processing {
+                let footer = Rect::from_min_max(
+                    pos2(rect.left() + 1.0, rect.bottom() - 34.0),
+                    rect.max - vec2(1.0, 1.0),
+                );
+                let rounding = egui::CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    ..9.into()
+                };
+                p.rect_filled(footer, rounding, Color32::from_black_alpha(212));
+                paint_label(ui, footer.shrink2(vec2(12.0, 5.0)), name, 14.0);
+            }
             if response.hovered() {
                 media_picker_icon(ui, rect.center(), 22.0);
             }
         } else {
-            let center = rect.center() - vec2(0.0, 9.0);
+            let center = rect.center() - vec2(0.0, if processing { 20.0 } else { 9.0 });
             media_picker_icon(ui, center, 16.0);
             p.text(
                 center + vec2(0.0, 28.0),
@@ -337,6 +321,7 @@ impl Desktop {
         if response.clicked() {
             self.choose_media(slot);
         }
+        rect
     }
 
     fn brightness_control(&mut self, ui: &mut Ui) {
@@ -480,6 +465,45 @@ impl Desktop {
             self.play_recent(layout);
         }
     }
+}
+
+fn media_progress(ui: &Ui, media: Rect, message: &str, fraction: Option<f32>) {
+    let bounds = media.shrink(5.0);
+    let footer = Rect::from_min_max(pos2(bounds.left(), bounds.bottom() - 39.0), bounds.max);
+    let painter = ui.painter();
+    painter.rect_filled(footer, 7, INSET);
+    painter.rect_stroke(footer, 7, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
+
+    let left = footer.left() + 11.0;
+    let right = footer.right() - 11.0;
+    let label_right = if let Some(value) = fraction {
+        painter
+            .text(
+                pos2(right, footer.top() + 13.0),
+                Align2::RIGHT_CENTER,
+                format!("{:.0}%", value * 100.0),
+                FontId::monospace(12.0),
+                MUTED,
+            )
+            .left()
+            - 10.0
+    } else {
+        right
+    };
+    paint_label(
+        ui,
+        Rect::from_min_max(
+            pos2(left, footer.top() + 3.0),
+            pos2(label_right, footer.top() + 23.0),
+        ),
+        message,
+        13.0,
+    );
+    let track = Rect::from_min_max(
+        pos2(left, footer.bottom() - 13.0),
+        pos2(right, footer.bottom() - 7.0),
+    );
+    paint_progress(ui, track, fraction);
 }
 
 fn media_picker_icon(ui: &Ui, center: Pos2, radius: f32) {
