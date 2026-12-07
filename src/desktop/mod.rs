@@ -120,7 +120,7 @@ pub fn play_worker() -> ExitCode {
             }
         }
     });
-    service::playback(receive, false, || stop.requested());
+    service::playback(receive, false, false, || stop.requested());
     ExitCode::SUCCESS
 }
 

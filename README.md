@@ -26,19 +26,23 @@ RustyKanali plays images, GIFs, and video on the cooler using the Windows USB pr
 You need Windows x64, a TRYX PANORAMA SE with USB ID `391A:1021`, and FFmpeg with the `libx264` encoder. Close the official KANALI app before using RustyKanali so it releases the display.
 
 1. Open `RustyKanali.exe` from [Releases](https://github.com/NATroutter/RustyKanali/releases) or [build it from source](#build-from-source).
-2. In **Settings → FFmpeg → Browse**, select the folder containing `ffmpeg.exe`. To install FFmpeg through the app, select an empty folder and click **Download FFmpeg**.
+2. In **Settings → FFmpeg**, use **Test FFmpeg** to verify automatic detection. For a custom location, turn off **Automatic detection** and choose the folder containing `ffmpeg.exe`. To install FFmpeg through the app, use the default download folder or choose an empty folder, then click **Download FFmpeg**.
 3. In **Playback**, choose **Full screen** or **Split screen**. Select media, adjust the crop or choose **Fit to frame**, then click **Done**.
 4. For split playback, choose media for both **Side A** and **Side B**. Once both sides are selected, changing either side applies the pair automatically. Switching to a mode with a complete selection applies that selection too. Click a thumbnail or split preset in **Recent media** to apply it again.
 
 Processing progress appears at the bottom of the **Display** card. Playback status appears on the left of the top bar and service status on the right. **Settings → Display devices** shows the connected model, USB ID, supported layouts, firmware, and device app version when available.
 
-**Use automatic** looks for FFmpeg through `RUSTYKANALI_FFMPEG`, then resolves `ffmpeg.exe` on PATH when no override is set. The optional download uses `%LOCALAPPDATA%\RustyKanali\FFmpeg` by default.
+Use **Settings → General → Create shortcut…** to put a Windows shortcut in a folder of your choice. The shortcut points to the copy of RustyKanali you currently have open. Windows asks for administrator approval if the folder requires it.
+
+**Automatic detection** looks for FFmpeg through `RUSTYKANALI_FFMPEG`, then resolves `ffmpeg.exe` on PATH when no override is set. The app remembers your custom executable when you switch modes. The optional download uses `%LOCALAPPDATA%\RustyKanali\FFmpeg` by default.
+
+**Settings → General → Check for updates** controls release notifications. When enabled, the app checks [GitHub Releases](https://github.com/NATroutter/RustyKanali/releases/latest) on launch and every 12 hours while open. Use **Ignore** to dismiss that version or **Open latest release** to review and download it in your browser.
 
 ## Playback in the background
 
-Standalone playback stops when the app closes and resumes the saved RustyKanali selection when it opens again. If the USB playback session drops, the top bar shows when the app is reconnecting. To keep the display playing after closing the app, install the optional Windows service from **Settings → Windows service**, then apply media while the service is running.
+Standalone playback stops when the app closes and resumes the saved RustyKanali selection when it opens again. If the USB playback session drops, the top bar shows when the app is reconnecting. To keep the display playing after closing the app, install the optional Windows service from **Settings → General**. Installation hands off the saved display selection to the service.
 
-Installation requires administrator approval. The service runs under LocalService and starts with Windows, including before sign-in. It checks the stored layout and media catalog before resuming the last selection. Use **Uninstall service** in Settings to remove it. If you have an older RustyKanali service installed, reinstall it from the current app to enable split playback and brightness.
+Installation requires administrator approval. The service runs under LocalService and starts with Windows, including before sign-in. It checks the stored layout and media catalog before resuming the last selection. Use **Uninstall service** in Settings to remove it. To update an existing service, uninstall it and install it again from the current app.
 
 ## Command line
 

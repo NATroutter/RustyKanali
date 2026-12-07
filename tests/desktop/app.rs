@@ -71,7 +71,7 @@ fn closing_the_desktop_exits_playback_children() {
         "-Command",
         "Start-Sleep -Seconds 30",
     ]);
-    let mut child = events.spawn_media(&mut command).unwrap();
+    let mut child = events.spawn_owned(&mut command).unwrap();
     assert!(child.try_wait().unwrap().is_none());
     drop(desktop);
     assert_eq!(
@@ -79,7 +79,7 @@ fn closing_the_desktop_exits_playback_children() {
         0
     );
     child.wait().unwrap();
-    assert!(events.spawn_media(&mut command).is_err());
+    assert!(events.spawn_owned(&mut command).is_err());
 }
 
 #[test]
@@ -101,7 +101,22 @@ fn settings_page_renders_with_the_embedded_logo_and_native_widgets() {
             egui::CentralPanel::default().show(ctx, |ui| desktop.settings_page(ui));
         },
     );
-    assert!(!output.shapes.is_empty());
+    let text_pos = |label| {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert!(text_pos("Display devices").y < text_pos("General").y);
+    assert!(text_pos("General").y < text_pos("App shortcut").y);
+    assert!(text_pos("App shortcut").y < text_pos("Check for updates").y);
+    assert!(text_pos("Check for updates").y < text_pos("FFmpeg").y);
+    assert!(text_pos("Install service").x > text_pos("Windows service").x);
+    assert!(text_pos("Create shortcut…").x > text_pos("App shortcut").x);
     assert_eq!(ServiceState::Absent.action(), Some(true));
     assert_eq!(ServiceState::Running.action(), Some(false));
     assert_eq!(ServiceState::Stopping.action(), None);

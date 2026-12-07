@@ -35,6 +35,8 @@ pub enum Event {
     StandaloneLink(Result<bool, String>),
     StandaloneExited(bool),
     DisplayDone(Option<u8>, Result<String, String>),
+    ShortcutDone(Result<PathBuf, String>),
+    UpdateChecked(Option<String>),
     DownloadProgress(DownloadProgress),
     DownloadDone(Result<(), String>),
     FfmpegCheck(Result<(), String>),
@@ -73,12 +75,12 @@ pub enum Work {
 pub struct Events {
     pub sender: Sender<Event>,
     pub context: egui::Context,
-    pub media_processes: Weak<ProcessJob>,
+    pub child_processes: Weak<ProcessJob>,
 }
 
 impl Events {
-    pub(super) fn spawn_media(&self, command: &mut Command) -> io::Result<Child> {
-        self.media_processes
+    pub(super) fn spawn_owned(&self, command: &mut Command) -> io::Result<Child> {
+        self.child_processes
             .upgrade()
             .ok_or_else(|| io::Error::other("RustyKanali is closing."))?
             .spawn(command)
@@ -150,7 +152,7 @@ fn prepare_and_apply(
             item.target,
             source.crop,
             duration,
-            |command| events.spawn_media(command),
+            |command| events.spawn_owned(command),
             |fraction| {
                 let progress = start + 0.85 * fraction / count as f32;
                 events.send(Event::PlaybackProgress(label.clone(), Some(progress)));
@@ -242,7 +244,7 @@ impl Standalone {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let mut child = events.spawn_media(&mut command)?;
+        let mut child = events.spawn_owned(&mut command)?;
         let input = child.stdin.take().expect("piped playback stdin");
         let output = child.stdout.take().expect("piped playback stdout");
         let (send, replies) = mpsc::channel();
@@ -315,44 +317,141 @@ fn standalone_request(
         }
     }
 }
-pub fn manage_service(install: bool) -> Result<(), String> {
-    fn wide(text: &OsStr) -> Vec<u16> {
-        text.encode_wide().chain([0]).collect()
+pub fn check_for_update(events: &Events) -> Option<String> {
+    let system = PathBuf::from(std::env::var_os("SystemRoot")?);
+    let mut command = Command::new(system.join("System32/WindowsPowerShell/v1.0/powershell.exe"));
+    // The latest endpoint returns only published, stable releases.
+    let script = r"$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/NATroutter/RustyKanali/releases/latest' -UseBasicParsing -UserAgent 'RustyKanali' -TimeoutSec 12
+    [Console]::WriteLine($release.tag_name)
+} catch { exit 1 }";
+    command
+        .creation_flags(0x0800_0000)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let output = events
+        .spawn_owned(&mut command)
+        .ok()?
+        .wait_with_output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
     }
-    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
-    let exe = wide(exe.as_os_str());
-    let runas = wide(OsStr::new("runas"));
-    let action = wide(OsStr::new(if install {
+    let tag = std::str::from_utf8(&output.stdout).ok()?.trim();
+    newer_release(tag, env!("CARGO_PKG_VERSION"))
+}
+
+fn newer_release(tag: &str, current: &str) -> Option<String> {
+    fn version(text: &str) -> Option<[u64; 3]> {
+        let mut parts = text.strip_prefix('v').unwrap_or(text).split('.');
+        let version = [
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+        ];
+        parts.next().is_none().then_some(version)
+    }
+
+    let latest = version(tag)?;
+    if latest <= version(current)? {
+        return None;
+    }
+    Some(format!("{}.{}.{}", latest[0], latest[1], latest[2]))
+}
+
+pub fn manage_service(install: bool) -> Result<(), String> {
+    let action = OsStr::new(if install {
         "install-service"
     } else {
         "uninstall-service"
-    }));
+    });
+    match run_elevated(action) {
+        Ok(0) => Ok(()),
+        Ok(_) => {
+            Err("The service change did not complete. Check Windows Services for details.".into())
+        }
+        Err(error) if error.raw_os_error() == Some(1223) => Err("Service change canceled.".into()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+pub fn create_shortcut(directory: PathBuf) -> Result<PathBuf, String> {
+    let error = match crate::windows::shortcut::create(&directory) {
+        Ok(_) => return Ok(directory),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            match run_elevated(&shortcut_parameters(&directory)) {
+                Ok(0) => return Ok(directory),
+                Ok(_) => io::Error::other(
+                    "Windows could not save the shortcut with administrator access.",
+                ),
+                Err(error) if error.raw_os_error() == Some(1223) => {
+                    return Err("Shortcut creation canceled.".into());
+                }
+                Err(error) => error,
+            }
+        }
+        Err(error) => error,
+    };
+    Err(format!(
+        "Could not create a shortcut in {}. {error}",
+        directory.display()
+    ))
+}
+
+fn shortcut_parameters(directory: &std::path::Path) -> std::ffi::OsString {
+    use std::os::windows::ffi::OsStringExt;
+
+    let folder: Vec<u16> = directory.as_os_str().encode_wide().collect();
+    // Windows paths cannot contain quotes. Double any trailing backslashes
+    // so the command-line parser treats the closing quote as a delimiter.
+    let slashes = folder
+        .iter()
+        .rev()
+        .take_while(|&&unit| unit == b'\\' as u16)
+        .count();
+    let mut args: Vec<u16> = "create-shortcut \"".encode_utf16().collect();
+    args.extend(folder);
+    args.extend(std::iter::repeat_n(b'\\' as u16, slashes));
+    args.push(b'"' as u16);
+    std::ffi::OsString::from_wide(&args)
+}
+
+fn run_elevated(parameters: &OsStr) -> io::Result<u32> {
+    fn wide(text: &OsStr) -> Vec<u16> {
+        text.encode_wide().chain([0]).collect()
+    }
+    let exe = std::env::current_exe()?;
+    let exe = wide(exe.as_os_str());
+    let runas = wide(OsStr::new("runas"));
+    let parameters = wide(parameters);
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS,
         lpVerb: runas.as_ptr(),
         lpFile: exe.as_ptr(),
-        lpParameters: action.as_ptr(),
+        lpParameters: parameters.as_ptr(),
         hwnd: ptr::null_mut(),
         ..unsafe { std::mem::zeroed() }
     };
     if unsafe { ShellExecuteExW(&mut info) } == 0 || info.hProcess.is_null() {
-        let error = io::Error::last_os_error();
-        return Err(if error.raw_os_error() == Some(1223) {
-            "Service change canceled.".into()
-        } else {
-            error.to_string()
-        });
+        return Err(io::Error::last_os_error());
     }
     let handle = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
     let mut exit = 1;
     unsafe {
         WaitForSingleObject(handle.as_raw_handle(), u32::MAX);
-        GetExitCodeProcess(handle.as_raw_handle(), &mut exit);
+        if GetExitCodeProcess(handle.as_raw_handle(), &mut exit) == 0 {
+            return Err(io::Error::last_os_error());
+        }
     }
-    if exit == 0 {
-        Ok(())
-    } else {
-        Err("The service change did not complete. Check Windows Services for details.".into())
-    }
+    Ok(exit)
 }
+
+#[cfg(test)]
+#[path = "../../tests/desktop/tasks.rs"]
+mod tests;

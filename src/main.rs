@@ -50,6 +50,12 @@ fn main() -> ExitCode {
         #[cfg(windows)]
         [arg] if arg == "uninstall-service" => report_media(service::manage(false)),
         #[cfg(windows)]
+        [arg, folder] if arg == "create-shortcut" => report_media(
+            windows::shortcut::create(folder.as_ref())
+                .map(drop)
+                .map_err(|error| error.to_string()),
+        ),
+        #[cfg(windows)]
         [arg] if arg == "stop" => report_media(service::stop_playback()),
         #[cfg(windows)]
         [arg, path] if arg == "show-image" || arg == "show" => {

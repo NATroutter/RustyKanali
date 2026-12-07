@@ -1,4 +1,5 @@
 pub mod service;
+pub mod shortcut;
 pub mod usbprint;
 
 use std::ptr;

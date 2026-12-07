@@ -52,16 +52,31 @@ fn save_at(directory: &Path, name: &str, value: &str) -> io::Result<()> {
 }
 
 pub fn ffmpeg() -> io::Result<OsString> {
-    Ok(read("ffmpeg-path")?
-        .map(OsString::from)
-        .or_else(|| std::env::var_os("RUSTYKANALI_FFMPEG"))
-        .unwrap_or_else(|| "ffmpeg.exe".into()))
+    if !automatic_ffmpeg()? {
+        return configured_ffmpeg()?
+            .map(PathBuf::into_os_string)
+            .ok_or_else(|| io::Error::other("Choose an FFmpeg folder in Settings."));
+    }
+    Ok(std::env::var_os("RUSTYKANALI_FFMPEG").unwrap_or_else(|| "ffmpeg.exe".into()))
 }
 
-pub fn set_ffmpeg(path: Option<&Path>) -> io::Result<()> {
-    let Some(path) = path else {
-        return save("ffmpeg-path", "");
-    };
+pub fn configured_ffmpeg() -> io::Result<Option<PathBuf>> {
+    Ok(read("ffmpeg-path")?.map(PathBuf::from))
+}
+
+pub fn automatic_ffmpeg() -> io::Result<bool> {
+    match read("ffmpeg-mode")?.as_deref() {
+        Some("auto") => Ok(true),
+        Some("manual") => Ok(false),
+        _ => Ok(configured_ffmpeg()?.is_none()),
+    }
+}
+
+pub fn set_automatic_ffmpeg(enabled: bool) -> io::Result<()> {
+    save("ffmpeg-mode", if enabled { "auto" } else { "manual" })
+}
+
+pub fn set_ffmpeg(path: &Path) -> io::Result<()> {
     if !path.is_absolute()
         || !path.is_file()
         || !path
@@ -78,6 +93,22 @@ pub fn set_ffmpeg(path: Option<&Path>) -> io::Result<()> {
 
 pub fn default_install_folder() -> io::Result<PathBuf> {
     Ok(directory()?.join("FFmpeg"))
+}
+
+pub fn update_checks() -> io::Result<bool> {
+    Ok(read("update-checks")?.as_deref() != Some("off"))
+}
+
+pub fn set_update_checks(enabled: bool) -> io::Result<()> {
+    save("update-checks", if enabled { "on" } else { "off" })
+}
+
+pub fn ignored_release() -> io::Result<Option<String>> {
+    read("ignored-release")
+}
+
+pub fn ignore_release(version: &str) -> io::Result<()> {
+    save("ignored-release", version)
 }
 
 pub fn media_cache() -> io::Result<PathBuf> {

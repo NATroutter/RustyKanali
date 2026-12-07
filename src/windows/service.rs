@@ -164,7 +164,7 @@ fn report(state: u32, errors: u32, progress: u32) {
     }
 }
 
-unsafe extern "system" fn service_main(_: u32, _: *const *const u16) {
+unsafe extern "system" fn service_main(argc: u32, argv: *const *const u16) {
     let handle =
         unsafe { RegisterServiceCtrlHandlerExW(wide(SERVICE).as_ptr(), control, null_mut()) };
     if handle.is_null() {
@@ -172,7 +172,15 @@ unsafe extern "system" fn service_main(_: u32, _: *const *const u16) {
     }
     STATUS.store(handle, Ordering::Release);
     report(2, 0, 1);
-    let status = match serve() {
+    // The SCM supplies the service name followed by the arguments from StartServiceW.
+    let restore_on_install = argc == 2
+        && !argv.is_null()
+        && unsafe {
+            windows::core::PCWSTR(*argv.add(1))
+                .to_string()
+                .is_ok_and(|arg| arg == "restore")
+        };
+    let status = match serve(restore_on_install) {
         Ok(()) => 0,
         Err(error) => error.raw_os_error().unwrap_or(31) as u32,
     };
@@ -281,13 +289,29 @@ fn install_service() -> Result<(), String> {
         return Err(last_error());
     }
     let handle = ScHandle(handle);
-    if unsafe { StartServiceW(handle.0, 0, null()) } == 0 {
+    let name = wide(SERVICE);
+    let restore = wide("restore");
+    let args = [name.as_ptr(), restore.as_ptr()];
+    if unsafe { StartServiceW(handle.0, args.len() as u32, args.as_ptr()) } == 0 {
         return Err(format!(
             "Service registered, but it could not start. {}",
             last_error()
         ));
     }
-    Ok(())
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let pid = loop {
+        match service_state()? {
+            Some((4, pid)) if pid != 0 => break pid,
+            Some((2, _)) if Instant::now() < deadline => std::thread::sleep(TICK),
+            _ => {
+                return Err(
+                    "The service was registered but did not reach the running state.".into(),
+                );
+            }
+        }
+    };
+    crate::windows::usbprint::PlaybackStop::handoff()?;
+    request(pid, 7, 0, false, &[]).map(drop)
 }
 
 fn uninstall_service() -> Result<(), String> {
@@ -501,13 +525,14 @@ pub(crate) type Job = (Action, SyncSender<Result<String, String>>);
 pub(crate) enum Action {
     Apply(Layout<Prepared>, bool),
     Display(Option<u8>),
+    Restore,
     Stop,
 }
 
-fn serve() -> io::Result<()> {
+fn serve(restore_on_install: bool) -> io::Result<()> {
     let mut pipe = server(PIPE)?;
     let (send, receive) = mpsc::sync_channel(1);
-    let worker = std::thread::spawn(move || playback(receive, true, stopping));
+    let worker = std::thread::spawn(move || playback(receive, true, restore_on_install, stopping));
     report(4, 0, 0);
     let result = (|| {
         while !stopping() {
@@ -591,6 +616,7 @@ fn handle_client(pipe: &mut File, send: &SyncSender<Job>) -> Option<Result<Strin
         [4, 0, 0] if size == 0 => return Some(Ok(String::new())),
         [5, 0, 0] if size == 0 => Action::Display(None),
         [6, level @ 0..=100, 0] if size == 0 => Action::Display(Some(level)),
+        [7, 0, 0] if size == 0 => Action::Restore,
         [2, 0, 0] if size == 0 => Action::Stop,
         [1, kind, keep @ 0..=1] if (1..media::MAX_MEDIA_STREAM).contains(&size) => {
             let mut bytes = vec![0; size];
@@ -648,7 +674,12 @@ fn reply(pipe: &mut File, result: Result<String, String>) {
     let _ = pipe.write_all(&response);
 }
 
-pub(crate) fn playback(receive: Receiver<Job>, service_mode: bool, stopping: impl Fn() -> bool) {
+pub(crate) fn playback(
+    receive: Receiver<Job>,
+    service_mode: bool,
+    restore_on_install: bool,
+    stopping: impl Fn() -> bool,
+) {
     let save_resume = |enabled| {
         if service_mode {
             crate::settings::set_service_playback(enabled).map_err(|error| error.to_string())
@@ -657,7 +688,7 @@ pub(crate) fn playback(receive: Receiver<Job>, service_mode: bool, stopping: imp
         }
     };
     let mut resume = if service_mode {
-        crate::settings::service_playback().unwrap_or(false)
+        restore_on_install || crate::settings::service_playback().unwrap_or(false)
     } else {
         true
     };
@@ -712,6 +743,24 @@ pub(crate) fn playback(receive: Receiver<Job>, service_mode: bool, stopping: imp
                     });
                     let _ = reply.send(result);
                 }
+                Action::Restore => {
+                    resume = true;
+                    let result = (|| {
+                        save_resume(true)?;
+                        if session.is_none() && crate::windows::count_panorama_se_interfaces()? != 1
+                        {
+                            // Keep the restore pending until a single supported display connects.
+                            return Ok(());
+                        }
+                        resume = restore_session(&mut session)?;
+                        reconnecting = false;
+                        if !resume {
+                            save_resume(false)?;
+                        }
+                        Ok(())
+                    })();
+                    let _ = reply.send(result.map(|()| String::new()));
+                }
                 Action::Stop => {
                     resume = false;
                     reconnecting = false;
@@ -723,10 +772,12 @@ pub(crate) fn playback(receive: Receiver<Job>, service_mode: bool, stopping: imp
             && session.is_none()
             && crate::windows::count_panorama_se_interfaces().is_ok_and(|count| count == 1)
         {
-            match crate::with_usb_deadline(13, media::resume) {
+            match restore_session(&mut session) {
                 Ok(restored) => {
-                    resume = restored.is_some();
-                    session = restored;
+                    resume = restored;
+                    if restore_on_install && restored {
+                        let _ = save_resume(true);
+                    }
                     reconnecting = false;
                     crate::desktop::notice(format_args!(
                         "desktop-link {}",
@@ -778,6 +829,15 @@ pub(crate) fn playback(receive: Receiver<Job>, service_mode: bool, stopping: imp
             }
         }
     }
+}
+
+fn restore_session(
+    session: &mut Option<crate::windows::usbprint::Session>,
+) -> Result<bool, String> {
+    if session.is_none() {
+        *session = crate::with_usb_deadline(13, media::resume)?;
+    }
+    Ok(session.is_some())
 }
 
 fn report_reconnect(error: &str) {

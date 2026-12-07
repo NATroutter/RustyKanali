@@ -25,8 +25,8 @@ use super::{
 #[path = "app_view.rs"]
 pub(super) mod view;
 use view::{
-    ACCENT, AMBER, BORDER, CarouselMotion, GREEN, MUTED, RecentTile, SURFACE, load_thumbnail,
-    primary, show_progress, status_dot,
+    ACCENT, AMBER, BORDER, CarouselMotion, GREEN, INSET, MUTED, RecentTile, SURFACE,
+    load_thumbnail, primary, show_progress, status_dot, toggle_row,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -120,7 +120,7 @@ pub struct Desktop {
     logo: Option<TextureHandle>,
     page: Page,
     toasts: Toasts,
-    _media_processes: Arc<ProcessJob>,
+    _child_processes: Arc<ProcessJob>,
     events: Events,
     inbox: Receiver<Event>,
     devices: Result<Vec<(&'static str, &'static str)>, String>,
@@ -131,7 +131,13 @@ pub struct Desktop {
     service_busy: bool,
     folder: Option<PathBuf>,
     encoder: Option<PathBuf>,
+    automatic_encoder: bool,
     encoder_job: Option<EncoderJob>,
+    shortcut_busy: bool,
+    update_checks: bool,
+    update_busy: bool,
+    next_update: Instant,
+    update_available: Option<String>,
     worker: Sender<Work>,
     work_busy: bool,
     pending: Option<Layout<Choice>>,
@@ -172,14 +178,14 @@ impl Desktop {
                 )
             });
         let (sender, inbox) = mpsc::channel();
-        let media_processes = Arc::new(ProcessJob::default());
+        let child_processes = Arc::new(ProcessJob::default());
         let events = Events {
             sender,
             context: ctx.clone(),
-            media_processes: Arc::downgrade(&media_processes),
+            child_processes: Arc::downgrade(&child_processes),
         };
         let worker = tasks::playback_worker(&events);
-        let encoder = configured_encoder();
+        let encoder = settings::configured_ffmpeg().ok().flatten();
         let folder = encoder
             .as_ref()
             .and_then(|path| path.parent().map(PathBuf::from))
@@ -188,7 +194,7 @@ impl Desktop {
             logo,
             page: Page::Playback,
             toasts: Toasts::default(),
-            _media_processes: media_processes,
+            _child_processes: child_processes,
             events,
             inbox,
             devices: Ok(Vec::new()),
@@ -199,7 +205,13 @@ impl Desktop {
             service_busy: false,
             folder,
             encoder,
+            automatic_encoder: settings::automatic_ffmpeg().unwrap_or(true),
             encoder_job: None,
+            shortcut_busy: false,
+            update_checks: settings::update_checks().unwrap_or(true),
+            update_busy: false,
+            next_update: Instant::now(),
+            update_available: None,
             worker,
             work_busy: false,
             pending: None,
@@ -371,9 +383,31 @@ impl Desktop {
             Event::DownloadProgress(progress) => {
                 self.encoder_job = Some(EncoderJob::Downloading(Some(progress)));
             }
+            Event::ShortcutDone(result) => {
+                self.shortcut_busy = false;
+                match result {
+                    Ok(path) => self.toasts.push(
+                        Level::Success,
+                        format!("Shortcut created in {}.", path.display()),
+                    ),
+                    Err(error) if error == "Shortcut creation canceled." => {
+                        self.toasts.push(Level::Info, error)
+                    }
+                    Err(error) => self.toasts.push(Level::Error, error),
+                }
+            }
+            Event::UpdateChecked(release) => {
+                self.update_busy = false;
+                if self.update_checks
+                    && let Some(release) = release
+                    && settings::ignored_release().ok().flatten().as_ref() != Some(&release)
+                {
+                    self.update_available = Some(release);
+                }
+            }
             Event::DownloadDone(result) => {
                 self.encoder_job = None;
-                self.encoder = configured_encoder();
+                self.encoder = settings::configured_ffmpeg().ok().flatten();
                 self.toasts.result(result, "FFmpeg installed and selected.");
             }
             Event::FfmpegCheck(result) => {
@@ -384,6 +418,7 @@ impl Desktop {
             Event::ServiceDone { install, result } => {
                 self.service_busy = false;
                 self.refresh();
+                self.read_display |= self.can_control_display();
                 if matches!(&result, Err(error) if error == "Service change canceled.") {
                     self.toasts.push(Level::Warning, "Service change canceled.");
                 } else {
@@ -416,23 +451,29 @@ impl Desktop {
             app: fields.next().unwrap_or("").into(),
         });
         self.display_error = None;
+        let from_device = |name: &str| {
+            let id = name.strip_prefix("RustyKanali-")?.split('.').next()?;
+            let id = u128::from_str_radix(id, 16).ok()?;
+            cache::find(id)
+        };
+        let full_or_left = fields.next().and_then(from_device);
+        let right = fields.next().and_then(from_device);
+        let has_media = full_or_left.as_ref().is_some_and(|first| {
+            first.target == Target::Full
+                || right
+                    .as_ref()
+                    .is_some_and(|item| item.target == Target::Half)
+        });
+        if self.service == ServiceState::Running && has_media {
+            self.playback_status = PlaybackStatus::Playing;
+        }
         if self.active.is_none() {
-            let from_device = |name: &str| {
-                let id = name.strip_prefix("RustyKanali-")?.split('.').next()?;
-                let id = u128::from_str_radix(id, 16).ok()?;
-                cache::find(id)
-            };
-            let full_or_left = fields.next().and_then(from_device);
-            let right = fields.next().and_then(from_device);
             match (full_or_left, right) {
                 (Some(full), _) if full.target == Target::Full => {
                     if self.choices[Slot::Full as usize].is_none() {
                         self.store_choice(Slot::Full, Choice::Cached(full.clone()));
                     }
                     self.active = Some(Layout::Full(full));
-                    if self.service == ServiceState::Running {
-                        self.playback_status = PlaybackStatus::Playing;
-                    }
                 }
                 (Some(left), Some(right))
                     if left.target == Target::Half && right.target == Target::Half =>
@@ -452,9 +493,6 @@ impl Desktop {
                     }
                     self.active = Some(Layout::Split(left, right));
                     self.split |= untouched;
-                    if self.service == ServiceState::Running {
-                        self.playback_status = PlaybackStatus::Playing;
-                    }
                 }
                 _ => {}
             }
@@ -557,7 +595,7 @@ impl Desktop {
             editor: None,
         });
         self.events.work(move |events| {
-            let preview = render::preview(&path, |command| events.spawn_media(command));
+            let preview = render::preview(&path, |command| events.spawn_owned(command));
             events.send(Event::PreviewDone(id, path, preview));
         });
     }
@@ -588,14 +626,19 @@ impl Desktop {
         heading(ui, "Settings");
         ui.add_space(12.0);
         card(ui, |ui| self.device_card(ui));
+        card(ui, |ui| self.general_card(ui));
         card(ui, |ui| self.ffmpeg_card(ui));
-        card(ui, |ui| {
-            section(ui, "Windows service");
+    }
+
+    fn general_card(&mut self, ui: &mut egui::Ui) {
+        section(ui, "General");
+        settings_row(ui, "Windows service", |ui| {
             let action = self.service.action();
-            let title = match action {
-                Some(true) => "Install service",
-                Some(false) => "Uninstall service",
-                None => "Manage service",
+            let title = match (self.service_busy, action) {
+                (true, _) => "Working…",
+                (_, Some(true)) => "Install service",
+                (_, Some(false)) => "Uninstall service",
+                _ => "Manage service",
             };
             if ui
                 .add_enabled(
@@ -614,6 +657,33 @@ impl Desktop {
                 });
             }
         });
+        ui.separator();
+        settings_row(ui, "App shortcut", |ui| {
+            if ui
+                .add_enabled(!self.shortcut_busy, egui::Button::new("Create shortcut…"))
+                .clicked()
+                && let Some(directory) = rfd::FileDialog::new()
+                    .set_title("Choose where to create the RustyKanali shortcut")
+                    .pick_folder()
+            {
+                self.shortcut_busy = true;
+                self.events.work(move |events| {
+                    events.send(Event::ShortcutDone(tasks::create_shortcut(directory)));
+                });
+            }
+        });
+        ui.separator();
+        if toggle_row(ui, "Check for updates", self.update_checks, true).clicked() {
+            let enabled = !self.update_checks;
+            match settings::set_update_checks(enabled) {
+                Ok(()) => {
+                    self.update_checks = enabled;
+                    self.update_available = None;
+                    self.next_update = Instant::now();
+                }
+                Err(error) => self.toasts.push(Level::Error, error.to_string()),
+            }
+        }
     }
 
     fn device_card(&mut self, ui: &mut egui::Ui) {
@@ -670,55 +740,83 @@ impl Desktop {
     }
     fn ffmpeg_card(&mut self, ui: &mut egui::Ui) {
         section(ui, "FFmpeg");
-        let empty = self.folder.as_deref().is_some_and(ffmpeg::folder_is_empty);
-        let location = match (&self.folder, &self.encoder) {
-            (Some(folder), _) if empty => format!("Download to {}", folder.display()),
-            (_, Some(encoder)) => format!("Using {}", encoder.display()),
-            _ => "Automatic (system PATH)".into(),
+        let idle = self.encoder_job.is_none();
+        if toggle_row(ui, "Automatic detection", self.automatic_encoder, idle).clicked() {
+            let enabled = !self.automatic_encoder;
+            match settings::set_automatic_ffmpeg(enabled) {
+                Ok(()) => self.automatic_encoder = enabled,
+                Err(error) => self.toasts.push(Level::Error, error.to_string()),
+            }
+        }
+        let download_to = self
+            .folder
+            .clone()
+            .filter(|folder| ffmpeg::folder_is_empty(folder));
+        let (label, location) = if self.automatic_encoder {
+            (
+                "Search location",
+                std::env::var_os("RUSTYKANALI_FFMPEG")
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "System PATH".into()),
+            )
+        } else if let Some(folder) = &download_to {
+            ("Download folder", folder.display().to_string())
+        } else if let Some(encoder) = &self.encoder {
+            ("Selected executable", encoder.display().to_string())
+        } else {
+            (
+                "Selected executable",
+                "Choose a folder containing FFmpeg".into(),
+            )
         };
-        ui.add(Label::new(RichText::new(location).color(MUTED)).wrap());
+        Frame::new()
+            .fill(INSET)
+            .corner_radius(8)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.label(RichText::new(label).size(12.0).color(MUTED));
+                ui.add(Label::new(location).wrap());
+            });
         ui.horizontal_wrapped(|ui| {
-            let idle = self.encoder_job.is_none();
-            if ui.add_enabled(idle, egui::Button::new("Browse…")).clicked() {
+            if !self.automatic_encoder
+                && ui
+                    .add_enabled(idle, egui::Button::new("Choose folder…"))
+                    .clicked()
+            {
                 self.browse_encoder();
             }
-            if ui
-                .add_enabled(idle && empty, primary("Download FFmpeg"))
-                .clicked()
-                && let Some(folder) = self.folder.clone()
+            if !self.automatic_encoder
+                && let Some(folder) = download_to
+                && ui.add_enabled(idle, primary("Download FFmpeg")).clicked()
             {
                 self.encoder_job = Some(EncoderJob::Downloading(None));
                 self.events.work(move |events| {
                     let result = ffmpeg::download(folder, |progress| {
                         events.send(Event::DownloadProgress(progress))
                     })
-                    .and_then(|exe| {
-                        settings::set_ffmpeg(Some(&exe)).map_err(|error| error.to_string())
-                    });
+                    .and_then(|exe| settings::set_ffmpeg(&exe).map_err(|error| error.to_string()));
                     events.send(Event::DownloadDone(result));
                 });
             }
-            if ui
-                .add_enabled(idle, egui::Button::new("Test FFmpeg"))
-                .clicked()
+            if (self.automatic_encoder || self.encoder.is_some())
+                && ui
+                    .add_enabled(
+                        idle,
+                        egui::Button::new(
+                            if matches!(self.encoder_job, Some(EncoderJob::Testing)) {
+                                "Testing…"
+                            } else {
+                                "Test FFmpeg"
+                            },
+                        ),
+                    )
+                    .clicked()
             {
                 self.encoder_job = Some(EncoderJob::Testing);
                 self.events
                     .work(|events| events.send(Event::FfmpegCheck(ffmpeg::check())));
-            }
-            if ui
-                .add_enabled(idle, egui::Button::new("Use automatic"))
-                .clicked()
-            {
-                let result = settings::set_ffmpeg(None).map_err(|error| error.to_string());
-                if result.is_ok() {
-                    self.encoder = configured_encoder();
-                    self.folder = settings::default_install_folder().ok();
-                    self.toasts
-                        .push(Level::Info, "Automatic FFmpeg detection enabled.");
-                } else {
-                    self.toasts.result(result, "");
-                }
             }
         });
         if let Some(EncoderJob::Downloading(progress)) = &self.encoder_job {
@@ -743,21 +841,35 @@ impl Desktop {
         let executable = [folder.join("ffmpeg.exe"), folder.join("bin/ffmpeg.exe")]
             .into_iter()
             .find(|candidate| candidate.is_file());
-        self.folder = Some(folder.clone());
         if let Some(executable) = executable {
-            let result = settings::set_ffmpeg(Some(&executable)).map_err(|error| error.to_string());
+            let result = settings::set_ffmpeg(&executable).map_err(|error| error.to_string());
             if result.is_ok() {
                 self.encoder = Some(executable);
+                self.folder = Some(folder);
             }
             self.toasts.result(result, "FFmpeg location saved.");
         } else if ffmpeg::folder_is_empty(&folder) {
-            self.toasts
-                .push(Level::Info, "Empty folder selected. Ready to download.");
+            self.folder = Some(folder);
         } else {
             self.toasts.push(
                 Level::Warning,
                 "Choose a folder containing FFmpeg or an empty folder for download.",
             );
+        }
+    }
+
+    fn poll_updates(&mut self, ctx: &egui::Context) {
+        if !self.update_checks || self.update_busy {
+            return;
+        }
+        let now = Instant::now();
+        if now >= self.next_update {
+            self.update_busy = true;
+            self.next_update = now + Duration::from_secs(12 * 60 * 60);
+            self.events
+                .work(|events| events.send(Event::UpdateChecked(tasks::check_for_update(&events))));
+        } else {
+            ctx.request_repaint_after(self.next_update.saturating_duration_since(now));
         }
     }
 }
@@ -772,6 +884,7 @@ impl eframe::App for Desktop {
         }
         ctx.request_repaint_after(self.next_refresh.saturating_duration_since(Instant::now()));
         self.render_window(ctx);
+        self.poll_updates(ctx);
         self.crop_dialog(ctx);
         self.dispatch();
         self.toasts.show(ctx);
@@ -784,11 +897,11 @@ fn detail(ui: &mut egui::Ui, label: &str, value: &str) {
     ui.end_row();
 }
 
-fn configured_encoder() -> Option<PathBuf> {
-    settings::ffmpeg()
-        .ok()
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
+fn settings_row(ui: &mut egui::Ui, label: &str, action: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), action);
+    });
 }
 
 fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {

@@ -114,6 +114,7 @@ impl Desktop {
                                 egui::Layout::top_down(Align::Min),
                                 |ui| {
                                     ui.set_width(width);
+                                    self.update_notice(ui);
                                     match self.page {
                                         Page::Playback => self.playback_page(ui),
                                         Page::Settings => self.settings_page(ui),
@@ -124,6 +125,31 @@ impl Desktop {
                         });
                     });
             });
+    }
+
+    fn update_notice(&mut self, ui: &mut Ui) {
+        let Some(version) = &self.update_available else {
+            return;
+        };
+        let mut ignore = false;
+        card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("RustyKanali v{version} is available")).strong());
+                ignore = ui.button("Ignore").clicked();
+                if ui.add(primary("Open latest release")).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(concat!(
+                        env!("CARGO_PKG_REPOSITORY"),
+                        "/releases/latest"
+                    )));
+                }
+            });
+        });
+        if ignore {
+            match crate::settings::ignore_release(version) {
+                Ok(()) => self.update_available = None,
+                Err(error) => self.toasts.push(super::Level::Error, error.to_string()),
+            }
+        }
     }
 
     fn about_page(&self, ui: &mut Ui) {
@@ -468,6 +494,58 @@ impl Desktop {
             self.play_recent(layout);
         }
     }
+}
+
+pub(super) fn toggle_row(ui: &mut Ui, label: &str, on: bool, enabled: bool) -> Response {
+    let response = ui.add_enabled_ui(enabled, |ui| {
+        let (row, response) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, on, label)
+        });
+        let switch =
+            Rect::from_center_size(pos2(row.right() - 22.0, row.center().y), vec2(44.0, 24.0));
+        let hovered = enabled && response.hovered();
+        let fill = if on {
+            RED_BUTTON
+        } else if hovered {
+            HOVER
+        } else {
+            INSET
+        };
+        let stroke = if response.has_focus() || (on && hovered) {
+            ACCENT
+        } else {
+            BORDER
+        };
+        let thumb_x = if on {
+            switch.right() - 12.0
+        } else {
+            switch.left() + 12.0
+        };
+        let painter = ui.painter();
+        painter.text(
+            row.left_center(),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(14.0),
+            TEXT,
+        );
+        painter.rect(
+            switch,
+            12,
+            fill,
+            Stroke::new(1.0_f32, stroke),
+            StrokeKind::Inside,
+        );
+        painter.circle_filled(
+            pos2(thumb_x, switch.center().y),
+            7.5,
+            if on { TEXT } else { MUTED },
+        );
+        response.on_hover_cursor(CursorIcon::PointingHand)
+    });
+    response.inner
 }
 
 fn media_progress(ui: &Ui, media: Rect, message: &str, fraction: Option<f32>) {
