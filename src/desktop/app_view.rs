@@ -257,9 +257,7 @@ impl Desktop {
             } else {
                 self.media_slot(ui, Slot::Full, height);
             }
-            if let PlaybackStatus::Working(message, fraction) = &self.playback_status {
-                media_progress(ui, message, *fraction);
-            }
+            media_progress(ui, &self.playback_status);
         });
         card(ui, |ui| self.brightness_control(ui));
         card(ui, |ui| self.recent_card(ui));
@@ -502,8 +500,13 @@ fn media_picker_icon(ui: &Ui, center: Pos2, radius: f32) {
     ));
 }
 
-fn media_progress(ui: &mut Ui, message: &str, fraction: Option<f32>) {
+fn media_progress(ui: &mut Ui, status: &PlaybackStatus) {
+    // Reserve the footer even while idle so processing cannot move the controls below it.
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+    let (track, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+    let PlaybackStatus::Working(message, fraction) = status else {
+        return;
+    };
     let label_right = if let Some(value) = fraction {
         ui.painter()
             .text(
@@ -524,7 +527,7 @@ fn media_progress(ui: &mut Ui, message: &str, fraction: Option<f32>) {
         message,
         13.0,
     );
-    show_progress(ui, fraction);
+    paint_progress(ui, track, *fraction);
 }
 
 fn nav_item(ui: &mut Ui, page: Page, label: &str, selected: bool) -> Response {

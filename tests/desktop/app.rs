@@ -423,6 +423,48 @@ fn processing_progress_is_at_the_bottom_of_the_display_card() {
 }
 
 #[test]
+fn processing_keeps_playback_cards_in_place_through_all_phases() {
+    let ctx = egui::Context::default();
+    let mut desktop = Desktop::with_context(&ctx);
+    desktop.recent.clear();
+    let mut card_positions = |split, status| {
+        desktop.split = split;
+        desktop.playback_status = status;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(700.0, 804.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| desktop.render_window(ctx),
+        );
+        ["Brightness", "Recent media"].map(|label| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos.y),
+                    _ => None,
+                })
+                .unwrap()
+        })
+    };
+    for split in [false, true] {
+        let idle = card_positions(split, PlaybackStatus::Idle);
+        for status in [
+            PlaybackStatus::Working("Encoding media…".into(), Some(0.5)),
+            PlaybackStatus::Working("Applying media…".into(), None),
+            PlaybackStatus::Playing,
+            PlaybackStatus::Failed("Playback error".into()),
+        ] {
+            assert_eq!(card_positions(split, status), idle);
+        }
+    }
+}
+
+#[test]
 fn crop_dialog_keeps_done_visible_at_the_right_and_confirms_the_selection() {
     let ctx = egui::Context::default();
     let _desktop = Desktop::with_context(&ctx);
