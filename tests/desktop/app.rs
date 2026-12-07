@@ -442,6 +442,44 @@ fn incomplete_layouts_leave_the_active_media_playing() {
 }
 
 #[test]
+fn display_status_retries_after_a_usb_timeout() {
+    let ctx = egui::Context::default();
+    let mut desktop = Desktop::with_context(&ctx);
+    desktop.service = ServiceState::Running;
+    desktop.devices = Ok(vec![("1021", "PANORAMA SE")]);
+    let (worker, requests) = mpsc::channel();
+    desktop.worker = worker;
+
+    desktop.event(Event::DisplayDone(
+        None,
+        Err(format!(
+            "Could not verify TRYX USB ID 391A:1021: WriteFile completion failed: {}",
+            windows::usbprint::TRANSFER_TIMEOUT
+        )),
+    ));
+    desktop.dispatch();
+    assert!(requests.try_recv().is_err());
+    assert!(desktop.display_retry.is_some());
+
+    desktop.display_retry = Some(Instant::now());
+    desktop.dispatch();
+    assert!(matches!(requests.try_recv(), Ok(Work::Display(None))));
+    desktop.event(Event::DisplayDone(
+        None,
+        Ok("70\tfirmware\tapp\t\t\t1021".into()),
+    ));
+    assert!(desktop.display_error.is_none());
+    assert!(desktop.display_retry.is_none());
+    assert_eq!(desktop.brightness, Some(70));
+
+    desktop.event(Event::DisplayDone(
+        None,
+        Err("The reported TRYX product does not match this USB ID.".into()),
+    ));
+    assert!(desktop.display_retry.is_none());
+}
+
+#[test]
 fn standalone_lost_keepalive_is_reported_and_worker_failure_is_retried_once() {
     let ctx = egui::Context::default();
     let mut desktop = Desktop::with_context(&ctx);

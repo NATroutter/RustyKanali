@@ -10,6 +10,7 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 const DISCOVERY_BUDGET: Duration = Duration::from_secs(8);
 const MAX_CANDIDATES: usize = 8;
 pub const MAX_DISPLAY_KEY: usize = 370;
+pub const TRANSFER_TIMEOUT: &str = "USB transfer timed out";
 const FRAME_HEADER: usize = 8;
 const READ_SIZE: usize = 16 * 1024;
 const ERROR_IO_PENDING: i32 = 997;
@@ -247,10 +248,7 @@ impl<'a> Operation<'a> {
         if result == 0 {
             let error = io::Error::last_os_error();
             if matches!(error.raw_os_error(), Some(WAIT_TIMEOUT | 996)) {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "USB transfer timed out",
-                ));
+                return Err(io::Error::new(io::ErrorKind::TimedOut, TRANSFER_TIMEOUT));
             }
             // Keep the completion guard armed for unexpected wait failures.
             return Err(error);

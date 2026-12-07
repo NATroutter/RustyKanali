@@ -152,6 +152,7 @@ pub struct Desktop {
     work_busy: bool,
     pending: Option<Layout<Choice>>,
     read_display: bool,
+    display_retry: Option<Instant>,
     brightness_write: Option<(u8, Instant)>,
     brightness: Option<u8>,
     brightness_confirmed: Option<u8>,
@@ -235,6 +236,7 @@ impl Desktop {
             work_busy: false,
             pending: None,
             read_display: false,
+            display_retry: None,
             brightness_write: None,
             brightness: None,
             brightness_confirmed: None,
@@ -274,6 +276,7 @@ impl Desktop {
             self.standalone_retry = true;
             self.display_details = None;
             self.display_error = None;
+            self.display_retry = None;
             self.brightness = None;
             self.brightness_confirmed = None;
             self.brightness_write = None;
@@ -462,6 +465,9 @@ impl Desktop {
                         }
                         if level.is_some() {
                             self.toasts.push(Level::Error, error.clone());
+                        }
+                        if level.is_none() && error.ends_with(windows::usbprint::TRANSFER_TIMEOUT) {
+                            self.display_retry = Some(Instant::now() + Duration::from_secs(5));
                         }
                         self.display_error = Some(error);
                     }
@@ -685,9 +691,18 @@ impl Desktop {
             Work::Display(None)
         } else if std::mem::take(&mut self.list_requested) {
             Work::ListDisplays(self.display_generation)
+        } else if self.can_control_display()
+            && self
+                .display_retry
+                .is_some_and(|retry| Instant::now() >= retry)
+        {
+            Work::Display(None)
         } else {
             return;
         };
+        if matches!(work, Work::Display(None)) {
+            self.display_retry = None;
+        }
         self.work_busy = self.worker.send(work).is_ok();
         if !self.work_busy {
             let error = "The playback worker is unavailable.";
