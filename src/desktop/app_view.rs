@@ -98,31 +98,31 @@ impl Desktop {
             )
             .show(ctx, |ui| self.topbar(ui));
         egui::CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(CANVAS)
-                    .inner_margin(egui::Margin::symmetric(30, 24)),
-            )
+            .frame(Frame::new().fill(CANVAS))
             .show(ctx, |ui| {
                 ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let width = ui.available_width().min(1040.0);
-                        ui.with_layout(egui::Layout::top_down(Align::Center), |ui| {
-                            ui.allocate_ui_with_layout(
-                                vec2(width, 0.0),
-                                egui::Layout::top_down(Align::Min),
-                                |ui| {
-                                    ui.set_width(width);
-                                    self.update_notice(ui);
-                                    match self.page {
-                                        Page::Playback => self.playback_page(ui),
-                                        Page::Settings => self.settings_page(ui),
-                                        Page::About => self.about_page(ui),
-                                    }
-                                },
-                            );
-                        });
+                        Frame::new()
+                            .inner_margin(egui::Margin::symmetric(30, 24))
+                            .show(ui, |ui| {
+                                let width = ui.available_width().min(1040.0);
+                                ui.with_layout(egui::Layout::top_down(Align::Center), |ui| {
+                                    ui.allocate_ui_with_layout(
+                                        vec2(width, 0.0),
+                                        egui::Layout::top_down(Align::Min),
+                                        |ui| {
+                                            ui.set_width(width);
+                                            self.update_notice(ui);
+                                            match self.page {
+                                                Page::Playback => self.playback_page(ui),
+                                                Page::Settings => self.settings_page(ui),
+                                                Page::About => self.about_page(ui),
+                                            }
+                                        },
+                                    );
+                                });
+                            });
                     });
             });
     }

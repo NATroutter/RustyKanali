@@ -626,6 +626,52 @@ fn processing_progress_is_at_the_bottom_of_the_display_card() {
 }
 
 #[test]
+fn vertical_scrollbar_stays_at_the_edge_of_the_content_pane() {
+    let ctx = egui::Context::default();
+    let mut desktop = Desktop::with_context(&ctx);
+    desktop.page = Page::Settings;
+    desktop.devices = Ok(vec![("1021", "PANORAMA SE"), ("1020", "PANORAMA")]);
+    ctx.style_mut(|style| style.animation_time = 0.0);
+
+    let mut render = |width, height| {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, height));
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerMoved(egui::pos2(
+                    width - 1.0,
+                    height / 2.0,
+                ))],
+                ..Default::default()
+            },
+            |ctx| desktop.render_window(ctx),
+        )
+    };
+    let scroll_track = |output: &egui::FullOutput, height: f32| {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(shape)
+                if shape.rect.width() <= 10.0 && shape.rect.height() >= height - 60.0 =>
+            {
+                Some(shape.rect)
+            }
+            _ => None,
+        })
+    };
+    for width in [700.0, 1500.0] {
+        // Egui uses the previous frame's overflow state while laying out the scroll area.
+        let _ = render(width, 1100.0);
+        let tall = render(width, 1100.0);
+        assert!(scroll_track(&tall, 1100.0).is_none());
+        let _ = render(width, 510.0);
+        let short = render(width, 510.0);
+        let track = scroll_track(&short, 510.0).expect("short window should show a scroll track");
+        assert_eq!(track.right(), width);
+        assert_eq!(track.top(), 54.0);
+        assert_eq!(track.bottom(), 510.0);
+    }
+}
+
+#[test]
 fn processing_keeps_playback_cards_in_place_through_all_phases() {
     let ctx = egui::Context::default();
     let mut desktop = Desktop::with_context(&ctx);
