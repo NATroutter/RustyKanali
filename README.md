@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/branding/logo.png" width="420" alt="RustyKanali">
+  <img src="assets/branding/logo-mark.svg" width="112" alt="RustyKanali logo">
 </p>
 
 <h1 align="center">RustyKanali</h1>

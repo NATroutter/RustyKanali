@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="RustyKanali cooling display symbol">
+  <g fill="#eb2323">
+    <path fill-rule="evenodd" d="M18 28 76 16Q84 14 84 23V105Q84 114 76 112L18 100Q10 98 10 90V38Q10 30 18 28ZM20 38V90L74 101V27Z"/>
+    <path d="M91 18 115 34Q120 37 120 43V85Q120 91 115 94L91 110V98L109 86V42L91 30Z"/>
+    <g transform="translate(47 64) scale(.83)">
+      <path d="M-5-7C-19-10-22-21-13-24-3-28 11-19 10-6 5-10 0-10-5-7Z"/>
+      <path d="M-5-7C-19-10-22-21-13-24-3-28 11-19 10-6 5-10 0-10-5-7Z" transform="rotate(120)"/>
+      <path d="M-5-7C-19-10-22-21-13-24-3-28 11-19 10-6 5-10 0-10-5-7Z" transform="rotate(240)"/>
+      <circle r="5"/>
+    </g>
+  </g>
+</svg>
