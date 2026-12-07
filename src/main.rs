@@ -14,7 +14,7 @@ use playback::media;
 #[cfg(windows)]
 use windows::{service, usbprint};
 
-const HELP: &str = "RustyKanali\n\nUsage: RustyKanali [probe|devices|inspect|show-image|show|gui|stop]\n\n  probe     Discover connected PANORAMA SE USB printer interfaces\n  devices   List known TRYX printer-class models\n  inspect   Read DeviceInfo and FileList from one connected cooler\n  show-image PATH [SECONDS [PAUSE_SECONDS] | --keepalive]   Upload and Apply a still image\n  show PATH [SECONDS|--keepalive]         Upload and Apply an image, GIF or video\n  gui                                    Open the playback window\n  stop                                   End background playback";
+const HELP: &str = "RustyKanali\n\nUsage: RustyKanali [probe|devices|inspect|show-image|show|gui|stop]\n\n  probe     Discover connected TRYX display USB interfaces\n  devices   List connected TRYX printer-class displays\n  inspect   Read DeviceInfo and FileList from one connected cooler\n  show-image PATH [SECONDS [PAUSE_SECONDS] | --keepalive]   Upload and Apply a still image\n  show PATH [SECONDS|--keepalive]         Upload and Apply an image, GIF or video\n  gui                                    Open the playback window\n  stop                                   End background playback";
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -35,12 +35,18 @@ fn main() -> ExitCode {
                 println!("No known TRYX printer interfaces detected.");
             }
             for (id, model) in models {
-                let support = if id == "1021" {
-                    "playback supported"
-                } else {
-                    "discovery only"
-                };
-                println!("{model} (391A:{}), {support}", id.to_ascii_uppercase());
+                if let Some(format) = windows::device_format(id) {
+                    let (width, height) = format.dimensions();
+                    let split = if format.supports_split() {
+                        ", split screen"
+                    } else {
+                        ""
+                    };
+                    println!(
+                        "{model} (391A:{}), {width} x {height}, playback and brightness{split}",
+                        id.to_ascii_uppercase()
+                    );
+                }
             }
         })),
         #[cfg(windows)]
@@ -127,11 +133,11 @@ fn report_inspect() -> ExitCode {
 fn report_probe() -> ExitCode {
     match count_interfaces() {
         Ok(0) => {
-            eprintln!("No connected PANORAMA SE (391A:1021) USB printer interface found.");
+            eprintln!("No recognized TRYX display USB interface found.");
             ExitCode::from(1)
         }
         Ok(count) => {
-            println!("TRYX PANORAMA SE (391A:1021): {count} connected USB printer interface(s)");
+            println!("TRYX: {count} connected display USB interface(s)");
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -144,7 +150,7 @@ fn report_probe() -> ExitCode {
 fn count_interfaces() -> Result<usize, String> {
     #[cfg(windows)]
     {
-        windows::count_panorama_se_interfaces()
+        windows::count_display_interfaces()
     }
     #[cfg(not(windows))]
     {
@@ -171,13 +177,14 @@ fn play(
     persistent: bool,
     pause_seconds: u32,
 ) -> Result<(), String> {
+    let format = windows::connected_format()?;
     if let Some(pid) = service::installed_pid()? {
         if seconds.is_some() {
             return Err(
                 "Timed USB diagnostics require the Windows service to be uninstalled.".into(),
             );
         }
-        let prepared = media::encode(path, image_only)?;
+        let prepared = media::encode(path, image_only, format)?;
         service::apply(pid, &prepared, persistent)?;
         desktop::notice(format_args!("Service verified upload and Apply."));
         if persistent {
@@ -190,7 +197,7 @@ fn play(
     let hold_usb = persistent;
     let stop = hold_usb.then(usbprint::PlaybackStop::create).transpose()?;
     let should_stop = || stop.as_ref().is_some_and(usbprint::PlaybackStop::requested);
-    let prepared = media::encode(path, image_only)?;
+    let prepared = media::encode(path, image_only, format)?;
     if should_stop() {
         return Ok(());
     }

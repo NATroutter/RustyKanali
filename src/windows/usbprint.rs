@@ -272,16 +272,14 @@ pub struct Session {
     device: OwnedHandle,
     buffer: Vec<u8>,
     track: u64,
+    pub id: &'static str,
+    pub format: crate::playback::media::Format,
+    ping: Option<bool>,
 }
 
 impl Session {
     pub fn open() -> Result<Self, String> {
-        let paths = super::panorama_se_interfaces()?;
-        let path = match paths.as_slice() {
-            [] => return Err("no connected PANORAMA SE (391A:1021) interface found".into()),
-            [path] => path,
-            _ => return Err("multiple PANORAMA SE interfaces found; expected one".into()),
-        };
+        let (id, format, path) = super::display_interface()?;
         // GENERIC_READ | GENERIC_WRITE, exclusive, OPEN_EXISTING, FILE_FLAG_OVERLAPPED.
         let handle = unsafe {
             CreateFileW(
@@ -315,6 +313,9 @@ impl Session {
             device,
             buffer: Vec::new(),
             track,
+            id,
+            format,
+            ping: None,
         })
     }
 
@@ -355,6 +356,14 @@ impl Session {
         mut stopped: impl FnMut() -> bool,
         mut heartbeat: impl FnMut(),
     ) -> Result<(), String> {
+        use crate::playback::media::{self, Format};
+        if self.ping.is_none() {
+            heartbeat();
+            let auto =
+                self.format == Format::Turris && media::automatic_keepalive(self).unwrap_or(false);
+            self.ping = Some(!auto);
+        }
+        let mut ping = self.ping.unwrap_or(true);
         let frame = crate::playback::protocol::request(0, 0, 10, b"\x0a\x06hello?");
         let stop = seconds.map(|seconds| Instant::now() + Duration::from_secs(u64::from(seconds)));
         let close = stop.map(|stop| stop + Duration::from_secs(u64::from(pause_seconds)));
@@ -377,9 +386,11 @@ impl Session {
             let mut tick = now + Duration::from_secs(2);
             if stop.is_none_or(|stop| now < stop) {
                 tick = stop.map_or(tick, |stop| tick.min(stop));
-                self.write(frame.clone())
-                    .map_err(|e| format!("keepalive Ping write: {e}"))?;
-                sent += 1;
+                if ping {
+                    self.write(frame.clone())
+                        .map_err(|e| format!("keepalive Ping write: {e}"))?;
+                    sent += 1;
+                }
             } else if !paused {
                 println!(
                     "USB Ping paused for {pause_seconds} seconds; handle and receive loop remain open"
@@ -397,9 +408,16 @@ impl Session {
                         }
                         self.buffer.extend_from_slice(&input.buffer[..count]);
                         while let Some(size) = complete_frame_size(&self.buffer)? {
-                            crate::playback::protocol::check_periodic_response(
+                            let response = crate::playback::protocol::check_periodic_response(
                                 &self.buffer[FRAME_HEADER..size],
                             )?;
+                            if !response {
+                                if self.format != Format::Turris {
+                                    return Err("device reported an error during keepalive".into());
+                                }
+                                ping = false;
+                                self.ping = Some(false);
+                            }
                             self.buffer.drain(..size);
                         }
                         input = Operation::new(&self.device, vec![0; READ_SIZE])
@@ -429,11 +447,31 @@ impl Session {
     pub fn exchange<T>(
         &mut self,
         frame: Vec<u8>,
-        mut parse: impl FnMut(&[u8]) -> Result<Option<T>, String>,
+        parse: impl FnMut(&[u8]) -> Result<Option<T>, String>,
     ) -> Result<T, String> {
+        self.exchange_with_timeout(frame, QUERY_TIMEOUT, false, parse)?
+            .ok_or_else(|| "USB response deadline expired.".into())
+    }
+
+    pub fn exchange_optional<T>(
+        &mut self,
+        frame: Vec<u8>,
+        timeout: Duration,
+        parse: impl FnMut(&[u8]) -> Result<Option<T>, String>,
+    ) -> Result<Option<T>, String> {
+        self.exchange_with_timeout(frame, timeout, true, parse)
+    }
+
+    fn exchange_with_timeout<T>(
+        &mut self,
+        frame: Vec<u8>,
+        timeout: Duration,
+        allow_silence: bool,
+        mut parse: impl FnMut(&[u8]) -> Result<Option<T>, String>,
+    ) -> Result<Option<T>, String> {
         let device = &self.device;
         let buffer = &mut self.buffer;
-        let deadline = Instant::now() + QUERY_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         let mut input = Operation::new(device, vec![0; READ_SIZE]).map_err(|e| e.to_string())?;
         let mut output = Operation::new(device, frame).map_err(|e| e.to_string())?;
         input
@@ -444,7 +482,21 @@ impl Session {
 
         let mut received = 0;
         loop {
-            let count = input.finish(deadline).map_err(|e| format!("ReadFile completion failed after writing {written} bytes and receiving {received}: {e}"))?;
+            let count = match input.finish(deadline) {
+                Ok(count) => count,
+                Err(error)
+                    if allow_silence
+                        && error.kind() == io::ErrorKind::TimedOut
+                        && buffer.is_empty() =>
+                {
+                    return Ok(None);
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "ReadFile completion failed after writing {written} bytes and receiving {received}: {error}"
+                    ));
+                }
+            };
             if count == 0 || count > input.buffer.len() {
                 return Err(format!("unexpected USB read length {count}"));
             }
@@ -457,11 +509,14 @@ impl Session {
                 let result = parse(&buffer[FRAME_HEADER..frame_size])?;
                 buffer.drain(..frame_size);
                 if let Some(lines) = result {
-                    return Ok(lines);
+                    return Ok(Some(lines));
                 }
             }
 
             if Instant::now() >= deadline {
+                if allow_silence && buffer.is_empty() {
+                    return Ok(None);
+                }
                 return Err(format!(
                     "response deadline expired after receiving {received} bytes"
                 ));

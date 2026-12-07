@@ -44,7 +44,7 @@ fn crop_preview_and_split_encode_use_the_selected_source_area() {
     let media = encode(
         &fixture,
         false,
-        Target::Half,
+        Target::HALF,
         Some(crop),
         preview.duration,
         Command::spawn,
@@ -79,6 +79,45 @@ fn crop_preview_and_split_encode_use_the_selected_source_area() {
     assert_eq!(frame.dimensions(), (1120, 1080));
     let [red, _, blue] = frame.get_pixel(10, 10).0;
     assert!(blue > 200 && red < 30);
+
+    use super::super::media::Format;
+    let still = folder.join("still.png");
+    fs::write(&still, &output.stdout).unwrap();
+    for (format, half, source, width, height) in [
+        (Format::Stage, true, &fixture, 720, 720),
+        (Format::Stage, false, &fixture, 1440, 720),
+        (Format::Holo, false, &still, 640, 480),
+        (Format::Turris, false, &fixture, 1280, 720),
+    ] {
+        let target = Target::new(format, half).unwrap();
+        let media = encode(source, false, target, None, None, Command::spawn, |_| {}).unwrap();
+        let (_, wrapped) = media.wire();
+        let metadata_len = u32::from_le_bytes(wrapped[..4].try_into().unwrap()) as usize;
+        fs::write(&stream, &wrapped[4 + metadata_len..]).unwrap();
+        let output = Command::new(crate::settings::ffmpeg().unwrap())
+            .args(["-v", "error", "-i"])
+            .arg(&stream)
+            .args([
+                "-frames:v",
+                "1",
+                "-f",
+                "image2pipe",
+                "-c:v",
+                "png",
+                "pipe:1",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{format:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let image =
+            image::load_from_memory_with_format(&output.stdout, image::ImageFormat::Png).unwrap();
+        assert_eq!((image.width(), image.height()), (width, height));
+    }
+    fs::remove_file(still).unwrap();
     fs::remove_file(fixture).unwrap();
     fs::remove_file(stream).unwrap();
     fs::remove_dir(folder).unwrap();

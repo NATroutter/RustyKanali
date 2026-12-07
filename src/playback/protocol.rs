@@ -115,18 +115,20 @@ pub fn put_integer(out: &mut Vec<u8>, number: u64, value: u64) {
     put_varint(out, value);
 }
 
-pub fn check_periodic_response(payload: &[u8]) -> Result<(), String> {
+pub fn check_periodic_response(payload: &[u8]) -> Result<bool, String> {
+    let mut accepted = true;
     fields(payload, |number, value| {
         if number == 2 {
             fields(value.bytes()?, |field, value| {
                 if field == 1 && value.integer()? != 0 {
-                    return Err("device reported an error during keepalive".into());
+                    accepted = false;
                 }
                 Ok(())
             })?;
         }
         Ok(())
-    })
+    })?;
+    Ok(accepted)
 }
 
 fn device_info(body: &[u8]) -> Result<Vec<String>, String> {

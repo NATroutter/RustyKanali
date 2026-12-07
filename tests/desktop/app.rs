@@ -235,7 +235,7 @@ fn split_edits_apply_automatically_once_both_sides_are_selected() {
         Choice::Cached(Recent {
             id,
             name: format!("Media {id}"),
-            target: Target::Half,
+            target: Target::HALF,
             thumbnail: std::sync::Arc::from([]),
         })
     };
@@ -270,6 +270,38 @@ fn split_edits_apply_automatically_once_both_sides_are_selected() {
 }
 
 #[test]
+fn split_controls_follow_the_connected_display_model() {
+    let ctx = egui::Context::default();
+    let mut desktop = Desktop::with_context(&ctx);
+    for (id, name, split) in [
+        ("1011", "PANORAMA", true),
+        ("1041", "STAGE ARGB 360", true),
+        ("1051", "HOLO 360", false),
+        ("2011", "TURRIS 620", false),
+    ] {
+        desktop.devices = Ok(vec![(id, name)]);
+        desktop.service = ServiceState::Absent;
+        desktop.split = true;
+        assert!(desktop.can_control_display());
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(900.0, 650.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| desktop.render_window(ctx),
+        );
+        let split_button = output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Split screen")
+        });
+        assert_eq!(split_button, split, "{name}");
+        assert_eq!(desktop.split, split, "{name}");
+    }
+}
+
+#[test]
 fn incomplete_layouts_leave_the_active_media_playing() {
     let ctx = egui::Context::default();
     let mut desktop = Desktop::with_context(&ctx);
@@ -279,17 +311,17 @@ fn incomplete_layouts_leave_the_active_media_playing() {
         target,
         thumbnail: std::sync::Arc::from([]),
     };
-    desktop.active = Some(Layout::Full(item(1, Target::Full)));
+    desktop.active = Some(Layout::Full(item(1, Target::FULL)));
     desktop.playback_status = PlaybackStatus::Playing;
     desktop.split = true;
     desktop.queue_layout(true);
     assert!(desktop.pending.is_none());
-    desktop.select(Slot::Left, Choice::Cached(item(2, Target::Half)));
+    desktop.select(Slot::Left, Choice::Cached(item(2, Target::HALF)));
     assert!(desktop.pending.is_none());
     assert!(matches!(desktop.active, Some(Layout::Full(item)) if item.id == 1));
     assert!(matches!(desktop.playback_status, PlaybackStatus::Playing));
 
-    desktop.active = Some(Layout::Split(item(2, Target::Half), item(3, Target::Half)));
+    desktop.active = Some(Layout::Split(item(2, Target::HALF), item(3, Target::HALF)));
     desktop.split = false;
     desktop.queue_layout(false);
     assert!(desktop.pending.is_none());
@@ -337,7 +369,7 @@ fn carousel_arrows_share_a_centerline_and_brightness_fills_available_width() {
                     Layout::Full(Recent {
                         id,
                         name: format!("Media {id}"),
-                        target: Target::Full,
+                        target: Target::FULL,
                         thumbnail: std::sync::Arc::from([]),
                     }),
                 )
@@ -349,7 +381,7 @@ fn carousel_arrows_share_a_centerline_and_brightness_fills_available_width() {
                 Choice::Cached(Recent {
                     id,
                     name: slot.label().into(),
-                    target: Target::Half,
+                    target: Target::HALF,
                     thumbnail: std::sync::Arc::from([]),
                 }),
             );
@@ -444,14 +476,14 @@ fn recent_tiles_replace_display_previews_and_switch_modes_on_click() {
     };
     desktop.store_choice(
         Slot::Full,
-        Choice::Cached(media(1, "Previous.png", Target::Full)),
+        Choice::Cached(media(1, "Previous.png", Target::FULL)),
     );
     desktop.recent = [
         Layout::Split(
-            media(2, "Left.png", Target::Half),
-            media(3, "Right.png", Target::Half),
+            media(2, "Left.png", Target::HALF),
+            media(3, "Right.png", Target::HALF),
         ),
-        Layout::Full(media(4, "New.png", Target::Full)),
+        Layout::Full(media(4, "New.png", Target::FULL)),
     ]
     .into_iter()
     .map(|layout| RecentTile::new(&ctx, layout))
@@ -720,7 +752,7 @@ fn crop_dialog_keeps_done_visible_at_the_right_and_confirms_the_selection() {
     let mut editor = crop::Editor::new(
         &ctx,
         PathBuf::from("Media.png"),
-        Target::Half,
+        Target::HALF,
         render::Preview {
             image: image::RgbaImage::new(480, 270),
             duration: None,
@@ -805,6 +837,6 @@ fn crop_dialog_keeps_done_visible_at_the_right_and_confirms_the_selection() {
     let Some(Some(source)) = result else {
         panic!("expected Done to confirm the crop")
     };
-    assert_eq!(source.recent.target, Target::Half);
+    assert_eq!(source.recent.target, Target::HALF);
     assert!(source.crop.unwrap().left > 2_500);
 }

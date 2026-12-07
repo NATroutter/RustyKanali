@@ -44,7 +44,7 @@ fn device_rejection_is_reported_for_a_matching_track() {
     put_message(&mut frame, 2, b"\x08\x02\x12\x04busy");
     let error = Query::DeviceInfo.response(&frame[8..], 17).unwrap_err();
     assert!(error.contains("code 2") && error.contains("busy"));
-    assert!(check_periodic_response(&frame[8..]).is_err());
+    assert!(!check_periodic_response(&frame[8..]).unwrap());
     assert!(
         Query::DeviceInfo
             .response(&frame[8..], 18)

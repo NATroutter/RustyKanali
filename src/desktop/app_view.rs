@@ -257,12 +257,18 @@ impl Desktop {
         heading(ui, "Playback");
         ui.add_space(4.0);
         card(ui, |ui| {
+            let supports_split = self.playback_format().supports_split();
+            if !supports_split {
+                self.split = false;
+            }
             let previous_mode = self.split;
             ui.horizontal(|ui| {
                 section(ui, "Display");
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    segmented(ui, 225.0, ["Full screen", "Split screen"], &mut self.split);
-                });
+                if supports_split {
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        segmented(ui, 225.0, ["Full screen", "Split screen"], &mut self.split);
+                    });
+                }
             });
             if self.split != previous_mode {
                 self.queue_layout(self.split);
@@ -420,10 +426,16 @@ impl Desktop {
 
     fn recent_card(&mut self, ui: &mut Ui) {
         section(ui, "Recent media");
-        if self.recent.is_empty() {
-            ui.label(
-                RichText::new("Media and split presets you apply will appear here.").color(MUTED),
-            );
+        let format = self.playback_format();
+        let compatible =
+            |tile: &RecentTile| tile.layout.items().all(|item| item.target.format == format);
+        if !self.recent.iter().any(compatible) {
+            let hint = if format.supports_split() {
+                "Media and split presets you apply will appear here."
+            } else {
+                "Media you apply will appear here."
+            };
+            ui.label(RichText::new(hint).color(MUTED));
             return;
         }
         let spacing = ui.spacing().item_spacing.x;
@@ -463,7 +475,7 @@ impl Desktop {
                         vec2(0.0, row_height),
                         egui::Layout::left_to_right(Align::Center),
                         |ui| {
-                            for tile in &self.recent {
+                            for tile in self.recent.iter().filter(|tile| compatible(tile)) {
                                 let active = self.active.as_ref().is_some_and(|active| {
                                     active
                                         .items()

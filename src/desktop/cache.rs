@@ -78,13 +78,13 @@ fn recent_at(directory: &Path) -> Vec<(SystemTime, Layout<Recent>, PathBuf)> {
                 "media" => {
                     let id = id(stem)?;
                     let (_, item, _) = open(&path, id).ok()?;
-                    (item.target == Target::Full).then_some(Layout::Full(item))?
+                    (!item.target.half).then_some(Layout::Full(item))?
                 }
                 "split" => {
                     let (left, right) = stem.split_once('-')?;
                     let left = lookup(id(left)?)?;
                     let right = lookup(id(right)?)?;
-                    (left.target == Target::Half && right.target == Target::Half)
+                    (left.target.half && left.target == right.target)
                         .then_some(Layout::Split(left, right))?
                 }
                 _ => return None,
@@ -102,9 +102,10 @@ fn open(path: &Path, id: u128) -> io::Result<(File, Recent, u8)> {
     let mut file = File::open(path)?;
     let mut header = [0; HEADER_SIZE];
     file.read_exact(&mut header)?;
-    let target = match &header[..6] {
-        [b'R', b'K', b'M', 1, 0..=2, 0] => Target::Full,
-        [b'R', b'K', b'M', 1, 0..=2, 1] => Target::Half,
+    let (target, kind) = match &header[..6] {
+        [b'R', b'K', b'M', 1, media, half @ 0..=1] => {
+            Target::decode(*media, *half == 1).ok_or_else(invalid)?
+        }
         _ => return Err(invalid()),
     };
     let name_size = usize::from(u16::from_le_bytes(header[6..8].try_into().unwrap()));
@@ -128,7 +129,7 @@ fn open(path: &Path, id: u128) -> io::Result<(File, Recent, u8)> {
             target,
             thumbnail: thumbnail.into(),
         },
-        header[4],
+        kind,
     ))
 }
 
@@ -167,7 +168,7 @@ pub fn stage(recent: &Recent, prepared: &Prepared) -> io::Result<()> {
             .create_new(true)
             .open(&temporary)?;
         let (kind, bytes) = prepared.wire();
-        let target = u8::from(recent.target == Target::Half);
+        let target = u8::from(recent.target.half);
         file.write_all(&[b'R', b'K', b'M', 1, kind, target])?;
         let name_size = u16::try_from(recent.name.len()).map_err(io::Error::other)?;
         file.write_all(&name_size.to_le_bytes())?;

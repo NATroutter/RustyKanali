@@ -434,11 +434,13 @@ fn read_reply(mut pipe: File) -> Result<String, String> {
 }
 
 pub fn apply(pid: u32, prepared: &Prepared, keep: bool) -> Result<(), String> {
+    check_device_support(pid)?;
     let (kind, bytes) = prepared.wire();
     request(pid, 1, kind, keep, bytes).map(drop)
 }
 
 pub fn apply_layout(pid: u32, layout: &Layout<Prepared>) -> Result<(), String> {
+    check_device_support(pid)?;
     match request(pid, 4, 0, false, &[]) {
         Ok(_) => {}
         Err(error) if error == "Unsupported playback service request." => {
@@ -458,6 +460,7 @@ pub fn apply_layout(pid: u32, layout: &Layout<Prepared>) -> Result<(), String> {
 }
 
 pub fn display_control(pid: u32, level: Option<u8>) -> Result<String, String> {
+    check_device_support(pid)?;
     let (command, kind) = level.map_or((5, 0), |level| (6, level));
     request(pid, command, kind, false, &[]).map_err(|error| {
         if error == "Unsupported playback service request." {
@@ -467,6 +470,21 @@ pub fn display_control(pid: u32, level: Option<u8>) -> Result<String, String> {
             error
         }
     })
+}
+
+fn check_device_support(pid: u32) -> Result<(), String> {
+    let (id, _, _) = crate::windows::display_interface()?;
+    if id != "1021" {
+        request(pid, 8, 0, false, &[]).map_err(|error| {
+            if error == "Unsupported playback service request." {
+                "This display requires the current RustyKanali service. Reinstall it from Settings."
+                    .into()
+            } else {
+                error
+            }
+        })?;
+    }
+    Ok(())
 }
 
 pub fn stop_playback() -> Result<(), String> {
@@ -613,7 +631,7 @@ fn handle_client(pipe: &mut File, send: &SyncSender<Job>) -> Option<Result<Strin
     read_pipe(pipe, &mut header, deadline).ok()?;
     let size = u32::from_le_bytes(header[3..].try_into().unwrap()) as usize;
     let action = match header[..3] {
-        [4, 0, 0] if size == 0 => return Some(Ok(String::new())),
+        [4 | 8, 0, 0] if size == 0 => return Some(Ok(String::new())),
         [5, 0, 0] if size == 0 => Action::Display(None),
         [6, level @ 0..=100, 0] if size == 0 => Action::Display(Some(level)),
         [7, 0, 0] if size == 0 => Action::Restore,
@@ -747,8 +765,7 @@ pub(crate) fn playback(
                     resume = true;
                     let result = (|| {
                         save_resume(true)?;
-                        if session.is_none() && crate::windows::count_panorama_se_interfaces()? != 1
-                        {
+                        if session.is_none() && crate::windows::count_display_interfaces()? != 1 {
                             // Keep the restore pending until a single supported display connects.
                             return Ok(());
                         }
@@ -770,7 +787,7 @@ pub(crate) fn playback(
             }
         } else if resume
             && session.is_none()
-            && crate::windows::count_panorama_se_interfaces().is_ok_and(|count| count == 1)
+            && crate::windows::count_display_interfaces().is_ok_and(|count| count == 1)
         {
             match restore_session(&mut session) {
                 Ok(restored) => {

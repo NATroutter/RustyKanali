@@ -2,7 +2,7 @@
 name = "rustykanali"
 version = "0.1.0"
 edition = "2024"
-description = "Local display utility for the TRYX PANORAMA SE"
+description = "Local media playback and display controls for TRYX devices"
 authors = ["NATroutter"]
 repository = "https://github.com/NATroutter/RustyKanali"
 

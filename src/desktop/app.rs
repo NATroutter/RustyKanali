@@ -8,7 +8,7 @@ use egui::vec2;
 
 use crate::playback::{
     ffmpeg::{self, DownloadProgress},
-    media::{Layout, Target},
+    media::{Format, Layout, Target},
     render,
 };
 use crate::{settings, windows};
@@ -88,14 +88,6 @@ enum Slot {
 }
 
 impl Slot {
-    fn target(self) -> Target {
-        if self == Self::Full {
-            Target::Full
-        } else {
-            Target::Half
-        }
-    }
-
     fn label(self) -> &'static str {
         match self {
             Self::Full => "Full screen",
@@ -108,6 +100,7 @@ impl Slot {
 struct CropDialog {
     id: u64,
     slot: Slot,
+    target: Target,
     editor: Option<crop::Editor>,
 }
 
@@ -124,6 +117,7 @@ pub struct Desktop {
     events: Events,
     inbox: Receiver<Event>,
     devices: Result<Vec<(&'static str, &'static str)>, String>,
+    display_format: Format,
     service: ServiceState,
     standalone_active: bool,
     standalone_retry: bool,
@@ -198,6 +192,7 @@ impl Desktop {
             events,
             inbox,
             devices: Ok(Vec::new()),
+            display_format: Format::Panorama,
             service: ServiceState::Unavailable,
             standalone_active: false,
             standalone_retry: true,
@@ -256,6 +251,19 @@ impl Desktop {
             self.brightness_write = None;
             self.devices = devices;
             self.service = service;
+            if let Some(format) = self.connected_format()
+                && format != self.display_format
+            {
+                self.display_format = format;
+                self.split = false;
+                self.choices = [None, None, None];
+                self.previews = [None, None, None];
+                self.active = None;
+                self.crop = None;
+                self.pending = None;
+                self.playback_status = PlaybackStatus::Idle;
+                self.move_recent = Some(CarouselMotion::new(0.0, 0.0));
+            }
             self.read_display = self.can_control_display();
         }
         self.standalone_active = windows::usbprint::PlaybackStop::is_active();
@@ -264,10 +272,18 @@ impl Desktop {
 
     fn can_control_display(&self) -> bool {
         matches!(self.service, ServiceState::Absent | ServiceState::Running)
-            && self
-                .devices
-                .as_ref()
-                .is_ok_and(|devices| devices.iter().filter(|(id, _)| *id == "1021").count() == 1)
+            && self.connected_format().is_some()
+    }
+
+    fn connected_format(&self) -> Option<Format> {
+        let [(id, _)] = self.devices.as_ref().ok()?.as_slice() else {
+            return None;
+        };
+        windows::device_format(id)
+    }
+
+    fn playback_format(&self) -> Format {
+        self.connected_format().unwrap_or(self.display_format)
     }
 
     fn event(&mut self, event: Event) {
@@ -281,7 +297,7 @@ impl Desktop {
                             dialog.editor = Some(crop::Editor::new(
                                 &self.events.context,
                                 path,
-                                dialog.slot.target(),
+                                dialog.target,
                                 preview,
                             ))
                         }
@@ -462,33 +478,29 @@ impl Desktop {
             app: fields.next().unwrap_or("").into(),
         });
         self.display_error = None;
+        let format = self.playback_format();
         let from_device = |name: &str| {
             let id = name.strip_prefix("RustyKanali-")?.split('.').next()?;
             let id = u128::from_str_radix(id, 16).ok()?;
-            cache::find(id)
+            cache::find(id).filter(|item| item.target.format == format)
         };
         let full_or_left = fields.next().and_then(from_device);
         let right = fields.next().and_then(from_device);
         let has_media = full_or_left.as_ref().is_some_and(|first| {
-            first.target == Target::Full
-                || right
-                    .as_ref()
-                    .is_some_and(|item| item.target == Target::Half)
+            !first.target.half || right.as_ref().is_some_and(|item| item.target.half)
         });
         if self.service == ServiceState::Running && has_media {
             self.playback_status = PlaybackStatus::Playing;
         }
         if self.active.is_none() {
             match (full_or_left, right) {
-                (Some(full), _) if full.target == Target::Full => {
+                (Some(full), _) if !full.target.half => {
                     if self.choices[Slot::Full as usize].is_none() {
                         self.store_choice(Slot::Full, Choice::Cached(full.clone()));
                     }
                     self.active = Some(Layout::Full(full));
                 }
-                (Some(left), Some(right))
-                    if left.target == Target::Half && right.target == Target::Half =>
-                {
+                (Some(left), Some(right)) if left.target.half && left.target == right.target => {
                     let untouched = self.choices.iter().all(Option::is_none) && self.crop.is_none();
                     if !self.recent.iter().any(|tile| {
                         matches!(&tile.layout, Layout::Split(a, b) if a.id == left.id && b.id == right.id)
@@ -551,6 +563,9 @@ impl Desktop {
     }
 
     fn queue_layout(&mut self, split: bool) {
+        let Some(target) = Target::new(self.playback_format(), split) else {
+            return;
+        };
         let selection = if split {
             self.choices[Slot::Left as usize]
                 .clone()
@@ -559,7 +574,9 @@ impl Desktop {
         } else {
             self.choices[Slot::Full as usize].clone().map(Layout::Full)
         };
-        if let Some(layout) = selection {
+        if let Some(layout) = selection
+            && layout.items().all(|item| item.recent().target == target)
+        {
             self.pending = Some(layout);
         }
     }
@@ -584,6 +601,9 @@ impl Desktop {
         self.events.context.request_repaint();
     }
     fn choose_media(&mut self, slot: Slot) {
+        let Some(target) = Target::new(self.playback_format(), slot != Slot::Full) else {
+            return;
+        };
         let path = rfd::FileDialog::new()
             .set_title(match slot {
                 Slot::Full => "Choose media for the cooler",
@@ -603,6 +623,7 @@ impl Desktop {
         self.crop = Some(CropDialog {
             id,
             slot,
+            target,
             editor: None,
         });
         self.events.work(move |events| {
@@ -739,12 +760,17 @@ impl Desktop {
                 .show(ui, |ui| {
                     detail(ui, "USB ID", &format!("391A:{}", id.to_ascii_uppercase()));
                     detail(ui, "Connection", "USB printer interface");
-                    if *id == "1021" {
-                        detail(ui, "Resolution", "2240 × 1080");
+                    if let Some(format) = windows::device_format(id) {
+                        let (width, height) = format.dimensions();
+                        detail(ui, "Resolution", &format!("{width} × {height}"));
                         detail(
                             ui,
                             "Playback layouts",
-                            "Full screen and independent left / right areas",
+                            if format.supports_split() {
+                                "Full screen and split screen"
+                            } else {
+                                "Full screen"
+                            },
                         );
                         if let Some(display) = &self.display_details {
                             if !display.firmware.is_empty() {
@@ -754,13 +780,14 @@ impl Desktop {
                                 detail(ui, "Device app", &display.app);
                             }
                         }
-                    } else {
-                        detail(ui, "Playback support", "USB discovery");
                     }
                 });
         }
-        if devices.iter().filter(|(id, _)| *id == "1021").count() > 1 {
-            ui.label(RichText::new("Connect one PANORAMA SE for playback control.").color(AMBER));
+        if devices.len() > 1 {
+            ui.label(
+                RichText::new("Connect one TRYX display at a time for playback control.")
+                    .color(AMBER),
+            );
         }
     }
     fn ffmpeg_card(&mut self, ui: &mut egui::Ui) {

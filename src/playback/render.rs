@@ -160,13 +160,17 @@ pub fn encode(
 ) -> Result<Prepared, String> {
     let (mut command, kind) = input(path, image_only)?;
     if kind == Kind::Image {
-        command.args(["-t", "60"]);
+        if target.format.uses_mxhd() {
+            command.args(["-frames:v", "1"]);
+        } else {
+            command.args(["-t", "60"]);
+        }
     }
-    let width = target.width();
+    let (width, height, fps) = (target.width(), target.height(), target.fps(kind as u8));
     let filter = match crop {
-        Some(crop) => format!("{},scale={width}:1080", crop.filter()),
+        Some(crop) => format!("{},scale={width}:{height}", crop.filter()),
         None => format!(
-            "scale=w='max(2,trunc(min({width},1080*dar)/2)*2)':h='max(2,trunc(min(1080,{width}/dar)/2)*2)',pad={width}:1080:(ow-iw)/2:(oh-ih)/2"
+            "scale=w='max(2,trunc(min({width},{height}*dar)/2)*2)':h='max(2,trunc(min({height},{width}/dar)/2)*2)',pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
         ),
     };
     command
@@ -178,11 +182,26 @@ pub fn encode(
             "pipe:2",
             "-vf",
         ])
-        .arg(format!("{filter},setsar=1,fps=30"))
-        .args([
-            "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "23",
-            "-f", "h264", "-fs",
-        ])
+        .arg(format!("{filter},setsar=1,fps={fps}"))
+        .args(["-an", "-c:v", "libx264", "-pix_fmt", "yuv420p"]);
+    if target.format.uses_mxhd() {
+        command.args(["-profile:v", "main", "-level:v", "4.1", "-preset", "fast"]);
+        match kind {
+            Kind::Image => {
+                command.args(["-crf", "18"]);
+            }
+            Kind::Gif => {
+                command.args(["-crf", "18", "-tune", "animation"]);
+            }
+            Kind::Video => {
+                command.args(["-b:v", "4M", "-maxrate", "12M", "-bufsize", "24M"]);
+            }
+        }
+    } else {
+        command.args(["-preset", "veryfast", "-crf", "23"]);
+    }
+    command
+        .args(["-f", "h264", "-fs"])
         .arg(MAX_MEDIA_STREAM.to_string())
         .arg("pipe:1")
         .stdin(Stdio::null())
@@ -193,11 +212,16 @@ pub fn encode(
     let output = std::thread::scope(|scope| {
         let output = scope.spawn(|| child.wait_with_output());
         let mut errors = Vec::new();
+        let mut frames = 0;
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
             if let Some(value) = line.strip_prefix("out_time_us=")
                 && let (Some(duration), Ok(micros)) = (duration, value.parse::<f64>())
             {
                 progress((micros / (duration * 1_000_000.0)).clamp(0.0, 0.99) as f32);
+            } else if let Some(value) = line.strip_prefix("frame=")
+                && let Ok(count) = value.trim().parse::<u32>()
+            {
+                frames = count;
             } else if !line.contains('=') && errors.len() < 12 {
                 errors.push(line);
             }
@@ -205,17 +229,17 @@ pub fn encode(
         output
             .join()
             .expect("FFmpeg worker")
-            .map(|output| (output, errors))
+            .map(|output| (output, errors, frames))
     })
     .map_err(launch_error)?;
-    let (output, errors) = output;
+    let (output, errors, frames) = output;
     if !output.status.success() {
         return Err(format!("FFmpeg failed. {}", errors.join("\n")));
     }
     if output.stdout.len() >= MAX_MEDIA_STREAM {
         return Err("Encoded media reached the 64 MiB limit.".into());
     }
-    Prepared::new(kind as u8, target, output.stdout)
+    Prepared::from_encoded(kind as u8, target, output.stdout, frames)
 }
 
 #[cfg(test)]

@@ -48,7 +48,10 @@ impl Editor {
             ),
             egui::TextureOptions::LINEAR,
         );
-        let crop = centered_crop(texture.aspect_ratio(), target.width() as f32 / 1080.0);
+        let crop = centered_crop(
+            texture.aspect_ratio(),
+            target.width() as f32 / target.height() as f32,
+        );
         Self {
             path,
             target,
@@ -82,7 +85,7 @@ impl Editor {
                     ui.painter().text(
                         badge.center(),
                         Align2::CENTER_CENTER,
-                        format!("{} × 1080", self.target.width()),
+                        format!("{} × {}", self.target.width(), self.target.height()),
                         FontId::monospace(12.0),
                         MUTED,
                     );
@@ -105,7 +108,7 @@ impl Editor {
                     {
                         self.crop = centered_crop(
                             self.texture.aspect_ratio(),
-                            self.target.width() as f32 / 1080.0,
+                            self.target.width() as f32 / self.target.height() as f32,
                         );
                     }
                 });
@@ -150,7 +153,10 @@ impl Editor {
         painter.rect_stroke(canvas, 10, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
         let bounds = canvas.shrink(14.0);
         let image_area = if self.fit {
-            let frame = fit_inside(bounds, self.target.width() as f32 / 1080.0);
+            let frame = fit_inside(
+                bounds,
+                self.target.width() as f32 / self.target.height() as f32,
+            );
             painter.rect_filled(frame, 4, Color32::BLACK);
             painter.rect_stroke(
                 frame.expand(0.5),

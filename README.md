@@ -15,7 +15,7 @@
 
 RustyKanali discovers TRYX devices through the Windows USB printer driver. On devices with playback support, it plays images, GIFs, and videos prepared locally with FFmpeg. The app does not collect PC statistics or telemetry.
 
-- **Full screen and split screen** with independent media for each side of the display.
+- **Full-screen playback**, with independent left and right media on models that support split screen.
 - **Crop and fit** with an interactive preview before encoding.
 - **Recent media** with cached encodes and reusable split presets.
 - **Brightness controls** and live playback progress in the desktop app.
@@ -23,18 +23,19 @@ RustyKanali discovers TRYX devices through the Windows USB printer driver. On de
 
 ## Device compatibility
 
-Recognized devices appear in **Settings → Display devices** and in the `devices` command. Use the USB ID to identify your model's capabilities, since some models share the same name across hardware variants.
+Recognized devices appear in **Settings → Display devices** and in the `devices` command. The current source supports full-screen media playback and brightness control for the USB IDs below. Connect one display at a time for playback control. These profiles apply to firmware that exposes the Windows USB printer interface.
 
-| TRYX model | USB ID | Available features |
-| --- | --- | --- |
-| PANORAMA | `391A:1011`, `391A:10B1` | USB discovery |
-| PANORAMA SE | `391A:1021` | USB discovery, full-screen and split-screen playback, brightness control |
-| PANORAMA SE | `391A:1061` | USB discovery |
-| PANORAMA SE V2 | `391A:1071` | USB discovery |
-| PANORAMA WB | `391A:1031`, `391A:10A1` | USB discovery |
-| STAGE ARGB 360 | `391A:1041` | USB discovery |
-| HOLO 360 | `391A:1051` | USB discovery |
-| TURRIS 620 | `391A:2011` | USB discovery |
+| TRYX model | USB ID | Media resolution | Split screen |
+| --- | --- | --- | --- |
+| PANORAMA | `391A:1011`, `391A:10B1` | 2240 × 1080 | Yes |
+| PANORAMA SE | `391A:1021`, `391A:1061` | 2240 × 1080 | Yes |
+| PANORAMA SE V2 | `391A:1071` | 2240 × 1080 | Yes |
+| PANORAMA WB | `391A:1031`, `391A:10A1` | 2240 × 1080 | Yes |
+| STAGE ARGB 360 | `391A:1041` | 1440 × 720 | Yes |
+| HOLO 360 | `391A:1051` | 640 × 480 | — |
+| TURRIS 620 | `391A:2011` | 1280 × 720 | — |
+
+RustyKanali has been tested on a physical PANORAMA SE (`391A:1021`). The other profiles are based on the published USB protocol and device profiles and still need on-device verification with the Windows build. The `v0.1.0` release executable provides playback and brightness control on `391A:1021`. [TRYX device profile reference](https://github.com/DXVSI/Tryx-Linux-GUI/blob/production/src/printerproductprofile.cpp).
 
 ## Getting started
 
@@ -42,7 +43,7 @@ RustyKanali runs on Windows x64. For media playback, connect a device with playb
 
 1. Open `RustyKanali.exe` from [Releases](https://github.com/NATroutter/RustyKanali/releases) or [build it from source](#build-from-source).
 2. In **Settings → FFmpeg**, use **Test FFmpeg** to verify automatic detection. For a custom location, turn off **Automatic detection** and choose the folder containing `ffmpeg.exe`. To install FFmpeg through the app, use the default download folder or choose an empty folder, then click **Download FFmpeg**.
-3. In **Playback**, choose **Full screen** or **Split screen**. Select media, adjust the crop or choose **Fit to frame**, then click **Done**.
+3. In **Playback**, select media, adjust the crop or choose **Fit to frame**, then click **Done**. On a device that supports split screen, use the mode selector to choose **Full screen** or **Split screen**.
 4. For split playback, choose media for both **Side A** and **Side B**. Once both sides are selected, changing either side applies the pair automatically. Switching to a mode with a complete selection applies that selection too. Click a thumbnail or split preset in **Recent media** to apply it again.
 
 Processing progress appears at the bottom of the **Display** card. Playback status appears on the left of the top bar and service status on the right. **Settings → Display devices** shows the connected model, USB ID, supported layouts, firmware, and device app version when available.
@@ -61,7 +62,7 @@ Installation requires administrator approval. The service runs under LocalServic
 
 ## Command line
 
-Run `devices` to list connected TRYX models. The `probe`, `inspect`, and media commands use the playback-capable USB interface in the compatibility table.
+Run `devices` to list connected TRYX models. The `inspect` and media commands use the connected display's profile.
 
 ```powershell
 .\RustyKanali.exe probe
@@ -75,14 +76,14 @@ Run `devices` to list connected TRYX models. The `probe`, `inspect`, and media c
 
 | Command | Purpose |
 | --- | --- |
-| `probe` | Find playback-capable USB interfaces without opening them. |
+| `probe` | Find recognized TRYX display interfaces without opening them. |
 | `devices` | List recognized TRYX USB display models and their support status. |
 | `inspect` | Read DeviceInfo and the media catalog from one connected cooler. |
 | `show PATH [SECONDS\|--keepalive]` | Prepare and apply media. Optionally keep the connection open for 1–3600 seconds or until stopped. |
 | `show-image PATH [SECONDS [PAUSE_SECONDS]\|--keepalive]` | Apply a still image. An optional second duration keeps the USB connection open after Ping stops for a receive-only diagnostic. |
 | `stop` | End background playback and clear the service's saved startup playback state. |
 
-`show` accepts PNG, JPEG, BMP, GIF, MP4, MOV, MKV, WebM, and AVI. The CLI fits media into 2240 × 1080 at 30 fps and encodes video-only H.264. Stills are encoded as one-minute clips. Each encoded stream must be under 64 MiB.
+`show` accepts PNG, JPEG, BMP, GIF, MP4, MOV, MKV, WebM, and AVI. The CLI fits media to the display's resolution and encodes video-only H.264. PANORAMA-family displays use raw H.264 at 30 fps and one-minute clips for still images. STAGE, HOLO, and TURRIS use an MXHD header and single-frame stills. Each encoded file must be under 64 MiB.
 
 Exit codes are `0` for success, `1` for an operation failure, and `2` for invalid arguments.
 
