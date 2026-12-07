@@ -52,6 +52,8 @@ fn main() -> ExitCode {
         #[cfg(windows)]
         [arg] if arg == "service" => report_media(service::dispatch()),
         #[cfg(windows)]
+        [arg] if arg == "upgrade-service" => report_media(service::update::apply()),
+        #[cfg(windows)]
         [arg] if service::ServiceChange::parse(arg).is_some() => report_media(service::manage(
             service::ServiceChange::parse(arg).unwrap(),
             None,

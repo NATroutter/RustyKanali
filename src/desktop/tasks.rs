@@ -53,6 +53,8 @@ pub enum Event {
         change: ServiceChange,
         result: Result<(), String>,
     },
+    ServiceUpgradeStarting,
+    ServiceUpgradeDone(Result<bool, String>),
 }
 
 #[derive(Clone)]
@@ -512,6 +514,27 @@ pub fn manage_service(change: ServiceChange) -> Result<(), String> {
         parameters = quoted_argument(command, OsStr::new(&key));
     }
     elevated_service_change(&parameters)
+}
+
+pub fn upgrade_service(events: &Events) -> Result<bool, String> {
+    if !service::update::needed()? {
+        return Ok(false);
+    }
+    events.send(Event::ServiceUpgradeStarting);
+    let result = elevated_service_change(OsStr::new("upgrade-service"));
+    match result {
+        Err(error) if error == "Service change canceled." => {
+            return Err("Windows service update canceled.".into());
+        }
+        Err(_) => {
+            return Err("The Windows service could not be updated. Check its status in Settings and try opening RustyKanali again.".into());
+        }
+        Ok(()) => {}
+    }
+    if service::update::needed()? {
+        return Err("Windows still reports an older RustyKanali service executable.".into());
+    }
+    Ok(true)
 }
 
 fn elevated_service_change(parameters: &OsStr) -> Result<(), String> {

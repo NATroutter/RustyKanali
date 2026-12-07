@@ -198,6 +198,7 @@ impl Desktop {
     fn topbar(&self, ui: &mut Ui) {
         let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::hover());
         let service_color = match self.service {
+            _ if self.service_upgrading => AMBER,
             ServiceState::Running => GREEN,
             ServiceState::Absent if self.standalone_active => GREEN,
             ServiceState::Absent => MUTED,
@@ -207,7 +208,14 @@ impl Desktop {
         let service = painter.text(
             bar.right_center(),
             Align2::RIGHT_CENTER,
-            format!("Service · {}", self.service.message()),
+            format!(
+                "Service · {}",
+                if self.service_upgrading {
+                    "Updating"
+                } else {
+                    self.service.message()
+                }
+            ),
             FontId::proportional(13.0),
             MUTED,
         );

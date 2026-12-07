@@ -136,6 +136,8 @@ pub struct Desktop {
     standalone_retry: bool,
     next_refresh: Instant,
     service_busy: bool,
+    service_upgrade_pending: bool,
+    service_upgrading: bool,
     service_autostart: Option<bool>,
     folder: Option<PathBuf>,
     encoder: Option<PathBuf>,
@@ -217,6 +219,8 @@ impl Desktop {
             standalone_retry: true,
             next_refresh: Instant::now(),
             service_busy: false,
+            service_upgrade_pending: true,
+            service_upgrading: false,
             service_autostart: None,
             folder,
             encoder,
@@ -558,6 +562,23 @@ impl Desktop {
                         self.playback_status = PlaybackStatus::Idle;
                     }
                     self.toasts.result(result, change.success());
+                }
+            }
+            Event::ServiceUpgradeStarting => self.service_upgrading = true,
+            Event::ServiceUpgradeDone(result) => {
+                self.service_busy = false;
+                self.service_upgrading = false;
+                match result {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        self.refresh();
+                        self.read_display |= self.can_control_display();
+                        self.toasts.push(Level::Success, "Windows service updated.");
+                    }
+                    Err(error) => {
+                        self.refresh();
+                        self.toasts.push(Level::Warning, error);
+                    }
                 }
             }
         }
@@ -1188,6 +1209,12 @@ fn display_label(displays: &[windows::usbprint::VerifiedDisplay], index: usize) 
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if std::mem::take(&mut self.service_upgrade_pending) {
+            self.service_busy = true;
+            self.events.work(|events| {
+                events.send(Event::ServiceUpgradeDone(tasks::upgrade_service(&events)))
+            });
+        }
         while let Ok(event) = self.inbox.try_recv() {
             self.event(event);
         }

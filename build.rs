@@ -10,12 +10,29 @@ fn main() {
     }
 
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
+    println!("cargo:rerun-if-changed=src");
+    println!("cargo:rerun-if-changed=Cargo.toml");
+    println!("cargo:rerun-if-changed=Cargo.lock");
+    let built_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock after Unix epoch")
+        .as_nanos();
+    let version = env::var("CARGO_PKG_VERSION").expect("package version");
+    println!("cargo:rustc-env=RUSTYKANALI_BUILD_TIME={built_at}");
+    std::fs::write(
+        output.join("service-build.txt"),
+        format!("RustyKanali {version} {built_at}"),
+    )
+    .expect("write the Windows build identity");
     let source = output.join("app-icon.rc");
     let copied_icon = output.join("app-icon.ico");
     let resource = output.join("app-icon.res");
     std::fs::copy(icon, &copied_icon).expect("copy the Windows icon");
-    std::fs::write(&source, "1 ICON \"app-icon.ico\"\n")
-        .expect("write the Windows resource script");
+    std::fs::write(
+        &source,
+        "1 ICON \"app-icon.ico\"\n2 RCDATA \"service-build.txt\"\n",
+    )
+    .expect("write the Windows resource script");
 
     let status = if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         let compile = |program: &Path| {

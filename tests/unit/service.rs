@@ -21,7 +21,7 @@ fn local_pipe_handles_repeated_clients() {
             assert!(matches!(action, Action::SelectDisplay(key) if key == target));
             complete.send(Ok(String::new())).unwrap();
         });
-        for _ in 0..6 {
+        for _ in 0..7 {
             let deadline = Instant::now() + Duration::from_secs(5);
             while !wait_for_client(&server).unwrap() {
                 assert!(Instant::now() < deadline);
@@ -52,6 +52,10 @@ fn local_pipe_handles_repeated_clients() {
     let mut client = connect(&name, std::process::id()).unwrap();
     client.write_all(&header(9, 0, false, 0)).unwrap();
     assert_eq!(read_reply(client).unwrap(), "");
+
+    let mut client = connect(&name, std::process::id()).unwrap();
+    client.write_all(&header(12, 0, false, 0)).unwrap();
+    assert_eq!(read_reply(client).unwrap(), update::BUILD_ID);
 
     let mut client = connect(&name, std::process::id()).unwrap();
     client.write_all(&header(10, 0, false, 0)).unwrap();

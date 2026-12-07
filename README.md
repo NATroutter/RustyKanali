@@ -64,7 +64,9 @@ Use **Settings → General → Create shortcut…** to put a Windows shortcut in
 
 Standalone playback stops when the app closes and resumes the saved RustyKanali selection when it opens again. If the USB playback session drops, the top bar shows when the app is reconnecting. To keep the display playing after closing the app, install the optional Windows service from **Settings → General**. Installation hands off the saved display selection to the service.
 
-The service runs under LocalService and checks the selected display's layout and media catalog before resuming playback. In **Settings → General**, use **Start service** and **Stop service** to control it manually. **Start service with Windows** is on by default and starts it before sign-in. Turn it off to use manual startup. Windows asks for administrator approval for service changes, including changing the selected display while the service is stopped. To update an existing service, uninstall it and install it again from the current app.
+The service runs under LocalService and checks the selected display's layout and media catalog before resuming playback. In **Settings → General**, use **Start service** and **Stop service** to control it manually. **Start service with Windows** is on by default and starts it before sign-in. Turn it off to use manual startup. Windows asks for administrator approval for service changes, including changing the selected display while the service is stopped.
+
+When you launch a newer RustyKanali build, the app updates the installed Windows service in place using that build's executable. Approve the Windows administrator prompt if it appears. The service keeps its startup setting and selected display. A running service restarts to resume playback, and a stopped service stays stopped. GitHub release checks continue to work independently.
 
 ## Command line
 

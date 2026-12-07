@@ -20,6 +20,9 @@ use windows_sys::Win32::System::Services::{
     SERVICE_START, SERVICE_STOP,
 };
 
+#[path = "service_update.rs"]
+pub mod update;
+
 const SERVICE: &str = "RustyKanali";
 const PIPE: &str = r"\\.\pipe\RustyKanali.Playback.v1";
 const ACCESS: u32 = 0x0010_0083; // Synchronize, read/write data and read attributes
@@ -322,6 +325,7 @@ pub fn save_preferred_display(key: &str) -> io::Result<()> {
 }
 
 pub fn set_stopped_preference(key: &str) -> Result<(), String> {
+    let _lock = lock_service_files(false)?;
     match service_state()? {
         Some((4, pid)) if pid != 0 => select_display(pid, key),
         Some((1, _)) => ensure_service_settings()
@@ -415,13 +419,33 @@ impl ServiceChange {
 }
 
 pub fn manage(change: ServiceChange, preferred: Option<&str>) -> Result<(), String> {
-    match change {
+    let lock = lock_service_files(change == ServiceChange::Install)?;
+    let result = match change {
         ServiceChange::Install => install_service(preferred),
         ServiceChange::Uninstall => uninstall_service(),
         ServiceChange::Start => start_installed_service(preferred),
         ServiceChange::Stop => stop_service(&open_installed(SERVICE_STOP)?),
         ServiceChange::Startup(enabled) => set_automatic_startup(enabled),
+    };
+    drop(lock);
+    if change == ServiceChange::Uninstall && result.is_ok() {
+        let destination = installed_executable()?;
+        let _ = std::fs::remove_dir(destination.parent().expect("installed service directory"));
     }
+    result
+}
+
+fn lock_service_files(create: bool) -> Result<Option<update::UpdateLock>, String> {
+    let destination = installed_executable()?;
+    let directory = destination.parent().expect("installed service directory");
+    if create {
+        std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+    } else if !directory.try_exists().map_err(|error| error.to_string())? {
+        return Ok(None);
+    }
+    update::UpdateLock::acquire(directory)
+        .map(Some)
+        .map_err(|error| error.to_string())
 }
 
 fn open_installed(access: u32) -> Result<ScHandle, String> {
@@ -437,6 +461,12 @@ fn open_installed(access: u32) -> Result<ScHandle, String> {
 }
 
 pub fn automatic_startup() -> Result<bool, String> {
+    with_service_config(|config| Ok(config.dwStartType == SERVICE_AUTO_START))
+}
+
+fn with_service_config<T>(
+    read: impl FnOnce(&QUERY_SERVICE_CONFIGW) -> Result<T, String>,
+) -> Result<T, String> {
     let service = open_installed(SERVICE_QUERY_CONFIG)?;
     let mut needed = 0;
     unsafe { QueryServiceConfigW(service.0, null_mut(), 0, &mut needed) };
@@ -448,7 +478,7 @@ pub fn automatic_startup() -> Result<bool, String> {
     if unsafe { QueryServiceConfigW(service.0, config, needed, &mut needed) } == 0 {
         return Err(last_error());
     }
-    Ok(unsafe { (*config).dwStartType } == SERVICE_AUTO_START)
+    read(unsafe { &*config })
 }
 
 fn set_automatic_startup(enabled: bool) -> Result<(), String> {
@@ -592,7 +622,6 @@ fn uninstall_service() -> Result<(), String> {
             "Service removed. Could not remove the copy in Program Files. {error}"
         ));
     }
-    let _ = std::fs::remove_dir(destination.parent().unwrap());
     Ok(())
 }
 
@@ -719,7 +748,7 @@ pub fn select_display(pid: u32, key: &str) -> Result<(), String> {
 fn display_selection_request(pid: u32, command: u8, data: &[u8]) -> Result<String, String> {
     request(pid, command, 0, false, data).map_err(|error| {
         if error == "Unsupported playback service request." {
-            "Display selection requires the current RustyKanali service. Reinstall it from Settings.".into()
+            "Display selection requires the current RustyKanali service. Relaunch RustyKanali and approve the Windows service update.".into()
         } else {
             error
         }
@@ -744,7 +773,7 @@ pub(crate) fn read_display_key(mut input: impl Read, size: usize) -> Result<Stri
 fn require_identity_check(pid: u32) -> Result<(), String> {
     request(pid, 9, 0, false, &[]).map(drop).map_err(|error| {
         if error == "Unsupported playback service request." {
-            "USB identity verification requires the current RustyKanali service. Reinstall it from Settings.".into()
+            "USB identity verification requires the current RustyKanali service. Relaunch RustyKanali and approve the Windows service update.".into()
         } else {
             error
         }
@@ -898,6 +927,7 @@ fn handle_client(pipe: &mut File, send: &SyncSender<Job>) -> Option<Result<Strin
     let size = u32::from_le_bytes(header[3..].try_into().unwrap()) as usize;
     let action = match header[..3] {
         [4 | 8 | 9, 0, 0] if size == 0 => return Some(Ok(String::new())),
+        [12, 0, 0] if size == 0 => return Some(Ok(update::BUILD_ID.into())),
         [5, 0, 0] if size == 0 => Action::Display(None),
         [6, level @ 0..=100, 0] if size == 0 => Action::Display(Some(level)),
         [7, 0, 0] if size == 0 => Action::Restore,
