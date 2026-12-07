@@ -4,7 +4,7 @@
 
 <h1 align="center">RustyKanali</h1>
 
-<p align="center">Local media playback and display controls for the TRYX PANORAMA SE on Windows.</p>
+<p align="center">A Windows utility for TRYX displays with local media playback and display controls.</p>
 
 <p align="center">
   <a href="https://github.com/NATroutter/RustyKanali/actions/workflows/windows-release.yml"><img src="https://img.shields.io/github/actions/workflow/status/NATroutter/RustyKanali/windows-release.yml?branch=main&amp;style=for-the-badge&amp;label=Windows%20build" alt="Windows build"></a>
@@ -13,7 +13,7 @@
   <a href="https://github.com/NATroutter/RustyKanali/releases"><img src="https://img.shields.io/badge/GitHub-Releases-24292F?style=for-the-badge&amp;logo=github" alt="GitHub Releases"></a>
 </p>
 
-RustyKanali plays images, GIFs, and video on the cooler using the Windows USB printer driver. Media is prepared locally with FFmpeg. The app does not collect PC statistics or telemetry.
+RustyKanali discovers TRYX devices through the Windows USB printer driver. On devices with playback support, it plays images, GIFs, and videos prepared locally with FFmpeg. The app does not collect PC statistics or telemetry.
 
 - **Full screen and split screen** with independent media for each side of the display.
 - **Crop and fit** with an interactive preview before encoding.
@@ -21,9 +21,24 @@ RustyKanali plays images, GIFs, and video on the cooler using the Windows USB pr
 - **Brightness controls** and live playback progress in the desktop app.
 - **Optional Windows service** for playback after closing the app or rebooting Windows.
 
+## Device compatibility
+
+Recognized devices appear in **Settings → Display devices** and in the `devices` command. Use the USB ID to identify your model's capabilities, since some models share the same name across hardware variants.
+
+| TRYX model | USB ID | Available features |
+| --- | --- | --- |
+| PANORAMA | `391A:1011`, `391A:10B1` | USB discovery |
+| PANORAMA SE | `391A:1021` | USB discovery, full-screen and split-screen playback, brightness control |
+| PANORAMA SE | `391A:1061` | USB discovery |
+| PANORAMA SE V2 | `391A:1071` | USB discovery |
+| PANORAMA WB | `391A:1031`, `391A:10A1` | USB discovery |
+| STAGE ARGB 360 | `391A:1041` | USB discovery |
+| HOLO 360 | `391A:1051` | USB discovery |
+| TURRIS 620 | `391A:2011` | USB discovery |
+
 ## Getting started
 
-You need Windows x64, a TRYX PANORAMA SE with USB ID `391A:1021`, and FFmpeg with the `libx264` encoder. Close the official KANALI app before using RustyKanali so it releases the display.
+RustyKanali runs on Windows x64. For media playback, connect a device with playback support listed above and install FFmpeg with the `libx264` encoder. Close the official KANALI app before starting playback so it releases the display.
 
 1. Open `RustyKanali.exe` from [Releases](https://github.com/NATroutter/RustyKanali/releases) or [build it from source](#build-from-source).
 2. In **Settings → FFmpeg**, use **Test FFmpeg** to verify automatic detection. For a custom location, turn off **Automatic detection** and choose the folder containing `ffmpeg.exe`. To install FFmpeg through the app, use the default download folder or choose an empty folder, then click **Download FFmpeg**.
@@ -46,6 +61,8 @@ Installation requires administrator approval. The service runs under LocalServic
 
 ## Command line
 
+Run `devices` to list connected TRYX models. The `probe`, `inspect`, and media commands use the playback-capable USB interface in the compatibility table.
+
 ```powershell
 .\RustyKanali.exe probe
 .\RustyKanali.exe devices
@@ -58,7 +75,7 @@ Installation requires administrator approval. The service runs under LocalServic
 
 | Command | Purpose |
 | --- | --- |
-| `probe` | Find PANORAMA SE USB interfaces without opening them. |
+| `probe` | Find playback-capable USB interfaces without opening them. |
 | `devices` | List recognized TRYX USB display models and their support status. |
 | `inspect` | Read DeviceInfo and the media catalog from one connected cooler. |
 | `show PATH [SECONDS\|--keepalive]` | Prepare and apply media. Optionally keep the connection open for 1–3600 seconds or until stopped. |
@@ -90,9 +107,9 @@ cargo test --locked --offline
 
 The Windows workflow builds and tests `main` and pull requests. A version tag builds the executable and creates a draft GitHub release with a SHA-256 checksum.
 
-## Compatibility and support
+## Reporting an issue
 
-Playback targets the PANORAMA SE `391A:1021`. Additional TRYX models can appear in the `devices` output for USB discovery. For a connection or playback problem, include the app version from **About**, the device ID and firmware from **Settings → Display devices**, and the error text in [a GitHub issue](https://github.com/NATroutter/RustyKanali/issues/new).
+For a connection or playback problem, include the app version from **About**, the model and USB ID from **Settings → Display devices**, the firmware version if shown, and the error text. [Open a GitHub issue](https://github.com/NATroutter/RustyKanali/issues/new).
 
 <details>
 <summary>Hardware verification</summary>
