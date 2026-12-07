@@ -7,10 +7,10 @@
 <p align="center">Local media playback and display controls for the TRYX PANORAMA SE on Windows.</p>
 
 <p align="center">
-  <a href="https://github.com/NATroutter/RustyKanali/actions/workflows/windows-release.yml"><img src="https://github.com/NATroutter/RustyKanali/actions/workflows/windows-release.yml/badge.svg?branch=main" alt="Windows build"></a>
-  <a href="#getting-started"><img src="https://img.shields.io/badge/Windows-x64-0078D4?logo=windows" alt="Windows x64"></a>
-  <a href="#build-from-source"><img src="https://img.shields.io/badge/Built_with-Rust-CE422B?logo=rust" alt="Built with Rust"></a>
-  <a href="https://github.com/NATroutter/RustyKanali/releases"><img src="https://img.shields.io/badge/GitHub-Releases-24292F?logo=github" alt="GitHub Releases"></a>
+  <a href="https://github.com/NATroutter/RustyKanali/actions/workflows/windows-release.yml"><img src="https://img.shields.io/github/actions/workflow/status/NATroutter/RustyKanali/windows-release.yml?branch=main&amp;style=for-the-badge&amp;label=Windows%20build" alt="Windows build"></a>
+  <a href="#getting-started"><img src="https://img.shields.io/badge/Windows-x64-0078D4?style=for-the-badge&amp;logo=windows" alt="Windows x64"></a>
+  <a href="#build-from-source"><img src="https://img.shields.io/badge/Built_with-Rust-CE422B?style=for-the-badge&amp;logo=rust" alt="Built with Rust"></a>
+  <a href="https://github.com/NATroutter/RustyKanali/releases"><img src="https://img.shields.io/badge/GitHub-Releases-24292F?style=for-the-badge&amp;logo=github" alt="GitHub Releases"></a>
 </p>
 
 RustyKanali plays images, GIFs, and video on the cooler using the Windows USB printer driver. Media is prepared locally with FFmpeg. The app does not collect PC statistics or telemetry.
@@ -30,7 +30,7 @@ You need Windows x64, a TRYX PANORAMA SE with USB ID `391A:1021`, and FFmpeg wit
 3. In **Playback**, choose **Full screen** or **Split screen**. Select media, adjust the crop or choose **Fit to frame**, then click **Done**.
 4. For split playback, choose media for both **Side A** and **Side B**, then click **Apply split**. Click a thumbnail or split preset in **Recent media** to apply it again.
 
-Playback progress appears on the left of the top bar. Service status appears on the right. **Settings → Display devices** shows the connected model, USB ID, supported layouts, firmware, and device app version when available.
+Processing progress appears at the bottom of the **Display** card. Playback status appears on the left of the top bar and service status on the right. **Settings → Display devices** shows the connected model, USB ID, supported layouts, firmware, and device app version when available.
 
 **Use automatic** looks for FFmpeg through `RUSTYKANALI_FFMPEG`, then resolves `ffmpeg.exe` on PATH when no override is set. The optional download uses `%LOCALAPPDATA%\RustyKanali\FFmpeg` by default.
 

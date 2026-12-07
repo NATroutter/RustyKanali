@@ -260,10 +260,103 @@ fn carousel_arrows_share_a_centerline_and_brightness_fills_available_width() {
 }
 
 #[test]
-fn top_bar_keeps_playback_progress_left_of_the_service_status() {
+fn recent_tiles_replace_display_previews_and_switch_modes_on_click() {
     let ctx = egui::Context::default();
     let mut desktop = Desktop::with_context(&ctx);
-    desktop.page = Page::Settings;
+    let media = |id, name: &str, target| {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            4,
+            4,
+            image::Rgba([id as u8, 40, 100, 255]),
+        ))
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+        Recent {
+            id,
+            name: name.into(),
+            target,
+            thumbnail: bytes.into_inner().into(),
+        }
+    };
+    desktop.store_choice(
+        Slot::Full,
+        Choice::Cached(media(1, "Previous.png", Target::Full)),
+    );
+    desktop.recent = [
+        Layout::Split(
+            media(2, "Left.png", Target::Half),
+            media(3, "Right.png", Target::Half),
+        ),
+        Layout::Full(media(4, "New.png", Target::Full)),
+    ]
+    .into_iter()
+    .map(|layout| RecentTile::new(&ctx, layout))
+    .collect();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1056.0, 804.0));
+    let mut render = |events| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| desktop.render_window(ctx),
+        )
+    };
+    let text = |output: &egui::FullOutput, name: &str, before: f32| {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == name && text.pos.y < before => {
+                Some(egui::Rect::from_min_size(text.pos, text.galley.size()).center())
+            }
+            _ => None,
+        })
+    };
+    let pointer = |pos, pressed| {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    };
+    let first = render(Vec::new());
+    let split = text(&first, "Left.png + Right.png", 804.0).unwrap();
+    let _ = render(pointer(split, true));
+    let split_view = render(pointer(split, false));
+    let left = text(&split_view, "Left.png", 360.0).expect("left slot updated in the click frame");
+    assert!(text(&split_view, "Right.png", 360.0).is_some());
+    assert!(text(&split_view, "Apply split", 410.0).is_some());
+    assert!(text(&split_view, "Previous.png", 360.0).is_none());
+    for label in ["Replace", "Side A", "Side B"] {
+        assert!(text(&split_view, label, 410.0).is_none());
+    }
+
+    let hover = render(vec![egui::Event::PointerMoved(left - vec2(0.0, 45.0))]);
+    assert!(hover.shapes.iter().any(|shape| matches!(
+        &shape.shape, egui::Shape::Circle(circle) if circle.radius == 22.0
+            && circle.center.x > left.x + 25.0 && circle.center.y < left.y
+    )));
+    let full = text(&hover, "New.png", 804.0).unwrap();
+    let away = render(vec![egui::Event::PointerMoved(full)]);
+    assert!(!away.shapes.iter().any(|shape| matches!(
+        &shape.shape, egui::Shape::Circle(circle) if circle.radius == 22.0
+    )));
+    let _ = render(pointer(full, true));
+    let full_view = render(pointer(full, false));
+    assert!(text(&full_view, "New.png", 360.0).is_some());
+    assert!(text(&full_view, "Apply split", 410.0).is_none());
+    assert!(!desktop.split);
+    assert!(matches!(desktop.pending, Some(Layout::Full(item)) if item.recent().id == 4));
+}
+
+#[test]
+fn processing_progress_is_at_the_bottom_of_the_display_card() {
+    let ctx = egui::Context::default();
+    let mut desktop = Desktop::with_context(&ctx);
     desktop.service = ServiceState::Running;
     desktop.playback_status = PlaybackStatus::Working("Encoding media…".into(), Some(0.5));
     let output = ctx.run(
@@ -286,14 +379,47 @@ fn top_bar_keeps_playback_progress_left_of_the_service_status() {
             })
             .expect("expected status text")
     };
-    let playback = text_position("Encoding media…  50%");
+    let playback = text_position("Processing media");
     let service = text_position("Service running");
     assert!(playback.x > 186.0 && service.x > 550.0);
-    assert!(playback.y < service.y && service.y < 54.0);
+    assert!((playback.y - service.y).abs() < 1.0 && service.y < 54.0);
+    let progress = text_position("Encoding media…");
+    let choose = text_position("Choose media");
+    let brightness = text_position("Brightness");
+    assert!(progress.y > choose.y && progress.y < brightness.y);
     assert!(output.shapes.iter().any(|shape| matches!(
-        &shape.shape, egui::Shape::Rect(rect) if rect.fill == ACCENT && rect.rect.height() == 3.0
-            && rect.rect.top() < 54.0 && rect.rect.right() < service.x
+        &shape.shape, egui::Shape::Rect(rect) if rect.fill == ACCENT && rect.rect.height() == 6.0
+            && rect.rect.top() > progress.y && rect.rect.bottom() < brightness.y
     )));
+    assert!(!output.shapes.iter().any(|shape| matches!(
+        &shape.shape, egui::Shape::Rect(rect) if rect.fill == ACCENT && rect.rect.top() < 54.0
+            && rect.rect.left() > 186.0
+    )));
+
+    desktop.split = true;
+    desktop.playback_status = PlaybackStatus::Working("Applying media…".into(), None);
+    let split = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(700.0, 510.0),
+            )),
+            ..Default::default()
+        },
+        |ctx| desktop.render_window(ctx),
+    );
+    let split_text_y = |label: &str| {
+        split
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(shape) if shape.galley.text() == label => Some(shape.pos.y),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert!(split_text_y("Apply split") < split_text_y("Applying media…"));
+    assert!(split_text_y("Applying media…") < split_text_y("Brightness"));
 }
 
 #[test]

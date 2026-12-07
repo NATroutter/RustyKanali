@@ -191,10 +191,10 @@ impl Desktop {
             service_color,
         );
 
-        let (color, message, progress) = match &self.playback_status {
-            PlaybackStatus::Idle => (MUTED, "Playback idle".into(), None),
+        let (color, message) = match &self.playback_status {
+            PlaybackStatus::Idle => (MUTED, "Playback idle".into()),
             PlaybackStatus::Playing if !self.can_control_display() => {
-                (AMBER, "Display unavailable".into(), None)
+                (AMBER, "Display unavailable".into())
             }
             PlaybackStatus::Playing => (
                 GREEN,
@@ -202,45 +202,24 @@ impl Desktop {
                     || "Playing".into(),
                     |layout| format!("Playing · {}", layout_name(layout)),
                 ),
-                None,
             ),
-            PlaybackStatus::Working(message, fraction) => (
-                ACCENT,
-                if let Some(value) = fraction {
-                    format!("{message}  {:.0}%", value * 100.0)
-                } else {
-                    message.clone()
-                },
-                Some(*fraction),
-            ),
-            PlaybackStatus::Failed(_) => (AMBER, "Playback failed".into(), None),
+            PlaybackStatus::Working(_, _) => (ACCENT, "Processing media".into()),
+            PlaybackStatus::Failed(_) => (AMBER, "Playback failed".into()),
         };
         let status = Rect::from_min_max(bar.min, pos2(service.left() - 30.0, bar.bottom()));
-        let line_height = if progress.is_some() {
-            bar.center().y - 7.0
-        } else {
-            bar.center().y
-        };
         let line = Rect::from_center_size(
-            pos2((status.left() + status.right()) / 2.0 + 8.0, line_height),
+            pos2((status.left() + status.right()) / 2.0 + 8.0, bar.center().y),
             vec2((status.width() - 16.0).max(0.0), 22.0),
         );
-        painter.circle_filled(pos2(status.left() + 4.0, line_height), 3.5, color);
+        painter.circle_filled(pos2(status.left() + 4.0, bar.center().y), 3.5, color);
         paint_label(ui, line, &message, 13.0);
-        if let Some(fraction) = progress {
-            let track = Rect::from_min_size(
-                pos2(line.left(), bar.center().y + 6.0),
-                vec2(line.width().min(288.0), 3.0),
-            );
-            paint_progress(ui, track, fraction);
-        }
-        let tooltip = match &self.playback_status {
-            PlaybackStatus::Failed(error) => error.clone(),
-            _ if self.work_busy && self.pending.is_some() => {
-                format!("{message}\nNext selection queued")
-            }
+        let mut tooltip = match &self.playback_status {
+            PlaybackStatus::Failed(detail) | PlaybackStatus::Working(detail, _) => detail.clone(),
             _ => message,
         };
+        if self.work_busy && self.pending.is_some() {
+            tooltip.push_str("\nNext selection queued");
+        }
         ui.interact(status, ui.id().with("playback-status"), Sense::hover())
             .on_hover_text(tooltip);
     }
@@ -262,17 +241,24 @@ impl Desktop {
                     self.media_slot(&mut columns[0], Slot::Left, height);
                     self.media_slot(&mut columns[1], Slot::Right, height);
                 });
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    let draft = self.split_draft();
-                    if ui
-                        .add_enabled(draft.is_some(), primary("Apply split"))
-                        .clicked()
-                    {
-                        self.pending = draft;
-                    }
-                });
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), 36.0),
+                    egui::Layout::right_to_left(Align::Center),
+                    |ui| {
+                        let draft = self.split_draft();
+                        if ui
+                            .add_enabled(draft.is_some(), primary("Apply split"))
+                            .clicked()
+                        {
+                            self.pending = draft;
+                        }
+                    },
+                );
             } else {
                 self.media_slot(ui, Slot::Full, height);
+            }
+            if let PlaybackStatus::Working(message, fraction) = &self.playback_status {
+                media_progress(ui, message, *fraction);
             }
         });
         card(ui, |ui| self.brightness_control(ui));
@@ -317,40 +303,17 @@ impl Desktop {
             };
             p.rect_filled(footer, rounding, Color32::from_black_alpha(212));
             paint_label(ui, footer.shrink2(vec2(12.0, 5.0)), name, 14.0);
-            let replacement = Rect::from_min_size(
-                pos2(rect.right() - 78.0, rect.top() + 10.0),
-                vec2(68.0, 26.0),
-            );
-            p.rect_filled(replacement, 6, Color32::from_black_alpha(195));
-            p.text(
-                replacement.center(),
-                Align2::CENTER_CENTER,
-                "Replace",
-                FontId::proportional(12.0),
-                TEXT,
-            );
+            if response.hovered() {
+                media_picker_icon(ui, rect.center(), 22.0);
+            }
         } else {
             let center = rect.center() - vec2(0.0, 9.0);
-            p.circle_filled(center, 16.0, HOVER);
-            let stroke = Stroke::new(1.5_f32, if response.hovered() { TEXT } else { MUTED });
-            p.line_segment([center - vec2(5.0, 0.0), center + vec2(5.0, 0.0)], stroke);
-            p.line_segment([center - vec2(0.0, 5.0), center + vec2(0.0, 5.0)], stroke);
+            media_picker_icon(ui, center, 16.0);
             p.text(
                 center + vec2(0.0, 28.0),
                 Align2::CENTER_CENTER,
                 "Choose media",
                 FontId::proportional(14.0),
-                TEXT,
-            );
-        }
-        if slot != Slot::Full {
-            let tag = Rect::from_min_size(rect.min + vec2(10.0, 10.0), vec2(53.0, 25.0));
-            p.rect_filled(tag, 6, Color32::from_black_alpha(180));
-            p.text(
-                tag.center(),
-                Align2::CENTER_CENTER,
-                slot.label(),
-                FontId::proportional(12.0),
                 TEXT,
             );
         }
@@ -506,6 +469,62 @@ impl Desktop {
             self.play_recent(layout);
         }
     }
+}
+
+fn media_picker_icon(ui: &Ui, center: Pos2, radius: f32) {
+    let painter = ui.painter();
+    painter.circle_filled(
+        center,
+        radius,
+        Color32::from_rgba_unmultiplied(19, 21, 27, 225),
+    );
+    painter.circle_stroke(
+        center,
+        radius,
+        Stroke::new(1.0_f32, Color32::from_white_alpha(48)),
+    );
+    let points = [
+        vec2(-8.0, 6.0),
+        vec2(-8.0, -6.0),
+        vec2(-3.0, -6.0),
+        vec2(-1.0, -3.0),
+        vec2(7.0, -3.0),
+        vec2(7.0, -0.5),
+        vec2(9.0, -0.5),
+        vec2(6.5, 6.0),
+        vec2(-8.0, 6.0),
+        vec2(-5.5, -0.5),
+        vec2(7.0, -0.5),
+    ];
+    painter.add(egui::Shape::line(
+        points.map(|offset| center + offset).to_vec(),
+        Stroke::new(1.5_f32, TEXT),
+    ));
+}
+
+fn media_progress(ui: &mut Ui, message: &str, fraction: Option<f32>) {
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+    let label_right = if let Some(value) = fraction {
+        ui.painter()
+            .text(
+                row.right_center(),
+                Align2::RIGHT_CENTER,
+                format!("{:.0}%", value * 100.0),
+                FontId::monospace(12.0),
+                MUTED,
+            )
+            .left()
+            - 10.0
+    } else {
+        row.right()
+    };
+    paint_label(
+        ui,
+        Rect::from_min_max(row.min, pos2(label_right, row.bottom())),
+        message,
+        13.0,
+    );
+    show_progress(ui, fraction);
 }
 
 fn nav_item(ui: &mut Ui, page: Page, label: &str, selected: bool) -> Response {
@@ -925,16 +944,8 @@ pub(in crate::desktop) fn editor_modal(id: &str) -> egui::Modal {
 }
 
 pub(super) fn show_progress(ui: &mut Ui, fraction: Option<f32>) {
-    if let Some(fraction) = fraction {
-        ui.add(
-            egui::ProgressBar::new(fraction)
-                .fill(ACCENT)
-                .show_percentage(),
-        );
-    } else {
-        let (track, _) = ui.allocate_exact_size(vec2(ui.available_width(), 7.0), Sense::hover());
-        paint_progress(ui, track, None);
-    }
+    let (track, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+    paint_progress(ui, track, fraction);
 }
 
 fn paint_progress(ui: &Ui, track: Rect, fraction: Option<f32>) {

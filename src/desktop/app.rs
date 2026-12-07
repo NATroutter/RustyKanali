@@ -479,6 +479,11 @@ impl Desktop {
                 self.pending = self.split_draft();
             }
         }
+        // The Display card is laid out before Recent media.
+        self.events
+            .context
+            .request_discard("Recent media changed the Display card");
+        self.events.context.request_repaint();
     }
     fn choose_media(&mut self, slot: Slot) {
         let path = rfd::FileDialog::new()
