@@ -496,16 +496,15 @@ impl Desktop {
     }
 }
 
-pub(super) fn toggle_row(ui: &mut Ui, label: &str, on: bool, enabled: bool) -> Response {
-    let response = ui.add_enabled_ui(enabled, |ui| {
-        let (row, response) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+pub(super) fn toggle_switch(ui: &mut Ui, label: &str, on: bool, enabled: bool) -> bool {
+    ui.add_enabled_ui(enabled, |ui| {
+        let (_, row) = ui.allocate_space(vec2(44.0, 36.0));
+        let switch = Rect::from_center_size(row.center(), vec2(44.0, 24.0));
+        let response = ui.interact(switch, ui.id().with(label), Sense::click());
         response.widget_info(|| {
             egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, on, label)
         });
-        let switch =
-            Rect::from_center_size(pos2(row.right() - 22.0, row.center().y), vec2(44.0, 24.0));
-        let hovered = enabled && response.hovered();
+        let hovered = response.hovered() && ui.rect_contains_pointer(switch);
         let fill = if on {
             RED_BUTTON
         } else if hovered {
@@ -524,13 +523,6 @@ pub(super) fn toggle_row(ui: &mut Ui, label: &str, on: bool, enabled: bool) -> R
             switch.left() + 12.0
         };
         let painter = ui.painter();
-        painter.text(
-            row.left_center(),
-            Align2::LEFT_CENTER,
-            label,
-            FontId::proportional(14.0),
-            TEXT,
-        );
         painter.rect(
             switch,
             12,
@@ -543,9 +535,18 @@ pub(super) fn toggle_row(ui: &mut Ui, label: &str, on: bool, enabled: bool) -> R
             7.5,
             if on { TEXT } else { MUTED },
         );
-        response.on_hover_cursor(CursorIcon::PointingHand)
-    });
-    response.inner
+        if hovered {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        // Egui looks for nearby widgets just outside their bounds. For a pointer
+        // click, require the release to be on the switch itself.
+        response.clicked()
+            && (!response.clicked_by(egui::PointerButton::Primary)
+                || response
+                    .interact_pointer_pos()
+                    .is_some_and(|pos| switch.contains(pos)))
+    })
+    .inner
 }
 
 fn media_progress(ui: &Ui, media: Rect, message: &str, fraction: Option<f32>) {

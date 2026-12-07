@@ -26,7 +26,7 @@ use super::{
 pub(super) mod view;
 use view::{
     ACCENT, AMBER, BORDER, CarouselMotion, GREEN, INSET, MUTED, RecentTile, SURFACE,
-    load_thumbnail, primary, show_progress, status_dot, toggle_row,
+    load_thumbnail, primary, show_progress, status_dot, toggle_switch,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -396,13 +396,24 @@ impl Desktop {
                     Err(error) => self.toasts.push(Level::Error, error),
                 }
             }
-            Event::UpdateChecked(release) => {
+            Event::UpdateChecked { manual, result } => {
                 self.update_busy = false;
-                if self.update_checks
-                    && let Some(release) = release
-                    && settings::ignored_release().ok().flatten().as_ref() != Some(&release)
-                {
-                    self.update_available = Some(release);
+                if manual || self.update_checks {
+                    match result {
+                        Ok(Some(release))
+                            if manual
+                                || settings::ignored_release().ok().flatten().as_ref()
+                                    != Some(&release) =>
+                        {
+                            self.update_available = Some(release);
+                        }
+                        Ok(None) if manual => {
+                            self.update_available = None;
+                            self.toasts.push(Level::Info, "No newer release found.");
+                        }
+                        Err(error) if manual => self.toasts.push(Level::Error, error),
+                        _ => {}
+                    }
                 }
             }
             Event::DownloadDone(result) => {
@@ -673,17 +684,31 @@ impl Desktop {
             }
         });
         ui.separator();
-        if toggle_row(ui, "Check for updates", self.update_checks, true).clicked() {
-            let enabled = !self.update_checks;
-            match settings::set_update_checks(enabled) {
-                Ok(()) => {
-                    self.update_checks = enabled;
-                    self.update_available = None;
-                    self.next_update = Instant::now();
+        let label = "Automatic update checks";
+        settings_row(ui, label, |ui| {
+            if toggle_switch(ui, label, self.update_checks, true) {
+                let enabled = !self.update_checks;
+                match settings::set_update_checks(enabled) {
+                    Ok(()) => {
+                        self.update_checks = enabled;
+                        self.update_available = None;
+                        self.next_update = Instant::now();
+                    }
+                    Err(error) => self.toasts.push(Level::Error, error.to_string()),
                 }
-                Err(error) => self.toasts.push(Level::Error, error.to_string()),
             }
-        }
+            let title = if self.update_busy {
+                "Checking…"
+            } else {
+                "Check now"
+            };
+            if ui
+                .add_enabled(!self.update_busy, egui::Button::new(title))
+                .clicked()
+            {
+                self.start_update_check(true);
+            }
+        });
     }
 
     fn device_card(&mut self, ui: &mut egui::Ui) {
@@ -741,13 +766,16 @@ impl Desktop {
     fn ffmpeg_card(&mut self, ui: &mut egui::Ui) {
         section(ui, "FFmpeg");
         let idle = self.encoder_job.is_none();
-        if toggle_row(ui, "Automatic detection", self.automatic_encoder, idle).clicked() {
-            let enabled = !self.automatic_encoder;
-            match settings::set_automatic_ffmpeg(enabled) {
-                Ok(()) => self.automatic_encoder = enabled,
-                Err(error) => self.toasts.push(Level::Error, error.to_string()),
+        let label = "Automatic detection";
+        settings_row(ui, label, |ui| {
+            if toggle_switch(ui, label, self.automatic_encoder, idle) {
+                let enabled = !self.automatic_encoder;
+                match settings::set_automatic_ffmpeg(enabled) {
+                    Ok(()) => self.automatic_encoder = enabled,
+                    Err(error) => self.toasts.push(Level::Error, error.to_string()),
+                }
             }
-        }
+        });
         let download_to = self
             .folder
             .clone()
@@ -864,13 +892,19 @@ impl Desktop {
         }
         let now = Instant::now();
         if now >= self.next_update {
-            self.update_busy = true;
-            self.next_update = now + Duration::from_secs(12 * 60 * 60);
-            self.events
-                .work(|events| events.send(Event::UpdateChecked(tasks::check_for_update(&events))));
+            self.start_update_check(false);
         } else {
             ctx.request_repaint_after(self.next_update.saturating_duration_since(now));
         }
+    }
+
+    fn start_update_check(&mut self, manual: bool) {
+        self.update_busy = true;
+        self.next_update = Instant::now() + Duration::from_secs(12 * 60 * 60);
+        self.events.work(move |events| {
+            let result = tasks::check_for_update(&events);
+            events.send(Event::UpdateChecked { manual, result });
+        });
     }
 }
 

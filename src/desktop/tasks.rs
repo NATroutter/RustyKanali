@@ -36,7 +36,10 @@ pub enum Event {
     StandaloneExited(bool),
     DisplayDone(Option<u8>, Result<String, String>),
     ShortcutDone(Result<PathBuf, String>),
-    UpdateChecked(Option<String>),
+    UpdateChecked {
+        manual: bool,
+        result: Result<Option<String>, String>,
+    },
     DownloadProgress(DownloadProgress),
     DownloadDone(Result<(), String>),
     FfmpegCheck(Result<(), String>),
@@ -317,8 +320,10 @@ fn standalone_request(
         }
     }
 }
-pub fn check_for_update(events: &Events) -> Option<String> {
-    let system = PathBuf::from(std::env::var_os("SystemRoot")?);
+pub fn check_for_update(events: &Events) -> Result<Option<String>, String> {
+    let system = PathBuf::from(
+        std::env::var_os("SystemRoot").ok_or("Could not locate Windows PowerShell.")?,
+    );
     let mut command = Command::new(system.join("System32/WindowsPowerShell/v1.0/powershell.exe"));
     // The latest endpoint returns only published, stable releases.
     let script = r"$ErrorActionPreference = 'Stop'
@@ -327,7 +332,10 @@ try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/NATroutter/RustyKanali/releases/latest' -UseBasicParsing -UserAgent 'RustyKanali' -TimeoutSec 12
     [Console]::WriteLine($release.tag_name)
-} catch { exit 1 }";
+} catch {
+    if ([int]$_.Exception.Response.StatusCode -eq 404) { exit 0 }
+    exit 1
+}";
     command
         .creation_flags(0x0800_0000)
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
@@ -336,14 +344,13 @@ try {
         .stderr(Stdio::null());
     let output = events
         .spawn_owned(&mut command)
-        .ok()?
-        .wait_with_output()
-        .ok()?;
+        .and_then(Child::wait_with_output)
+        .map_err(|error| format!("Could not check for updates. {error}"))?;
     if !output.status.success() {
-        return None;
+        return Err("Could not check GitHub for updates. Try again in a moment.".into());
     }
-    let tag = std::str::from_utf8(&output.stdout).ok()?.trim();
-    newer_release(tag, env!("CARGO_PKG_VERSION"))
+    let tag = String::from_utf8_lossy(&output.stdout);
+    Ok(newer_release(tag.trim(), env!("CARGO_PKG_VERSION")))
 }
 
 fn newer_release(tag: &str, current: &str) -> Option<String> {

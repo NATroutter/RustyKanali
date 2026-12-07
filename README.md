@@ -36,7 +36,7 @@ Use **Settings → General → Create shortcut…** to put a Windows shortcut in
 
 **Automatic detection** looks for FFmpeg through `RUSTYKANALI_FFMPEG`, then resolves `ffmpeg.exe` on PATH when no override is set. The app remembers your custom executable when you switch modes. The optional download uses `%LOCALAPPDATA%\RustyKanali\FFmpeg` by default.
 
-**Settings → General → Check for updates** controls release notifications. When enabled, the app checks [GitHub Releases](https://github.com/NATroutter/RustyKanali/releases/latest) on launch and every 12 hours while open. Use **Ignore** to dismiss that version or **Open latest release** to review and download it in your browser.
+**Settings → General → Automatic update checks** controls checks on launch and every 12 hours while open. **Check now** queries [GitHub Releases](https://github.com/NATroutter/RustyKanali/releases/latest) whenever you choose, even with automatic checks off. Use **Ignore** to dismiss that version or **Open latest release** to review and download it in your browser.
 
 ## Playback in the background
 

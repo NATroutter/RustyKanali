@@ -113,13 +113,103 @@ fn settings_page_renders_with_the_embedded_logo_and_native_widgets() {
     };
     assert!(text_pos("Display devices").y < text_pos("General").y);
     assert!(text_pos("General").y < text_pos("App shortcut").y);
-    assert!(text_pos("App shortcut").y < text_pos("Check for updates").y);
-    assert!(text_pos("Check for updates").y < text_pos("FFmpeg").y);
+    assert!(text_pos("App shortcut").y < text_pos("Automatic update checks").y);
+    assert!(text_pos("Automatic update checks").y < text_pos("FFmpeg").y);
     assert!(text_pos("Install service").x > text_pos("Windows service").x);
     assert!(text_pos("Create shortcut…").x > text_pos("App shortcut").x);
+    assert!(text_pos("Check now").x > text_pos("Automatic update checks").x);
     assert_eq!(ServiceState::Absent.action(), Some(true));
     assert_eq!(ServiceState::Running.action(), Some(false));
     assert_eq!(ServiceState::Stopping.action(), None);
+}
+
+#[test]
+fn settings_switch_only_handles_pointer_clicks_on_the_control() {
+    let ctx = egui::Context::default();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(430.0, 130.0));
+    let mut activated = false;
+    let mut render = |events| {
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    settings_row(ui, "Automatic detection", |ui| {
+                        activated = toggle_switch(ui, "Automatic detection", false, true);
+                    });
+                });
+            },
+        );
+        (output, activated)
+    };
+    let (output, _) = render(Vec::new());
+    let switch = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(shape) if shape.rect.size() == vec2(44.0, 24.0) => Some(shape.rect),
+            _ => None,
+        })
+        .unwrap();
+    let click = |render: &mut dyn FnMut(Vec<egui::Event>) -> (egui::FullOutput, bool), pos| {
+        for pressed in [true, false] {
+            let (_, activated) = render(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            if !pressed {
+                return activated;
+            }
+        }
+        unreachable!()
+    };
+    assert!(!click(&mut render, egui::pos2(45.0, switch.center().y)));
+    assert!(!click(&mut render, egui::pos2(220.0, switch.center().y)));
+    assert!(!click(&mut render, switch.left_center() - vec2(1.0, 0.0)));
+    assert!(!click(&mut render, switch.center_top() - vec2(0.0, 1.0)));
+    assert!(click(&mut render, switch.center()));
+    let press_key = |key| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let _ = render(vec![press_key(egui::Key::Tab)]);
+    let (_, activated) = render(vec![press_key(egui::Key::Space)]);
+    assert!(activated);
+}
+
+#[test]
+fn manual_update_results_work_with_automatic_checks_disabled() {
+    let ctx = egui::Context::default();
+    let mut desktop = Desktop::with_context(&ctx);
+    desktop.update_checks = false;
+    desktop.update_busy = true;
+    desktop.event(Event::UpdateChecked {
+        manual: false,
+        result: Ok(Some("99.0.0".into())),
+    });
+    assert!(desktop.update_available.is_none());
+    assert!(!desktop.update_busy);
+    desktop.event(Event::UpdateChecked {
+        manual: true,
+        result: Ok(Some("99.0.0".into())),
+    });
+    assert_eq!(desktop.update_available.as_deref(), Some("99.0.0"));
+    desktop.event(Event::UpdateChecked {
+        manual: true,
+        result: Ok(None),
+    });
+    assert!(desktop.update_available.is_none());
 }
 
 #[test]
