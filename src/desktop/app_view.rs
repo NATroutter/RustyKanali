@@ -181,7 +181,7 @@ impl Desktop {
         let service = painter.text(
             bar.right_center(),
             Align2::RIGHT_CENTER,
-            self.service.message(),
+            format!("Service · {}", self.service.message()),
             FontId::proportional(13.0),
             MUTED,
         );
@@ -203,7 +203,13 @@ impl Desktop {
                     |layout| format!("Playing · {}", layout_name(layout)),
                 ),
             ),
-            PlaybackStatus::Working(_, _) => (ACCENT, "Processing media".into()),
+            PlaybackStatus::Working(message, fraction) => (
+                ACCENT,
+                match fraction {
+                    Some(value) => format!("{message} · {:.0}%", value * 100.0),
+                    None => message.clone(),
+                },
+            ),
             PlaybackStatus::Failed(_) => (AMBER, "Playback failed".into()),
         };
         let status = Rect::from_min_max(bar.min, pos2(service.left() - 30.0, bar.bottom()));
@@ -214,7 +220,7 @@ impl Desktop {
         painter.circle_filled(pos2(status.left() + 4.0, bar.center().y), 3.5, color);
         paint_label(ui, line, &message, 13.0);
         let mut tooltip = match &self.playback_status {
-            PlaybackStatus::Failed(detail) | PlaybackStatus::Working(detail, _) => detail.clone(),
+            PlaybackStatus::Failed(detail) => detail.clone(),
             _ => message,
         };
         if self.work_busy && self.pending.is_some() {
@@ -227,7 +233,7 @@ impl Desktop {
     fn playback_page(&mut self, ui: &mut Ui) {
         heading(ui, "Playback");
         ui.add_space(4.0);
-        card(ui, |ui| {
+        let display = card(ui, |ui| {
             ui.horizontal(|ui| {
                 section(ui, "Display");
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -257,8 +263,15 @@ impl Desktop {
             } else {
                 self.media_slot(ui, Slot::Full, height);
             }
-            media_progress(ui, &self.playback_status);
         });
+        if let PlaybackStatus::Working(_, fraction) = &self.playback_status {
+            // Paint within the card's existing bottom padding so progress adds no layout height.
+            let track = Rect::from_min_max(
+                display.rect.left_bottom() + vec2(21.0, -10.0),
+                display.rect.right_bottom() - vec2(21.0, 6.0),
+            );
+            paint_progress(ui, track, *fraction);
+        }
         card(ui, |ui| self.brightness_control(ui));
         card(ui, |ui| self.recent_card(ui));
     }
@@ -498,36 +511,6 @@ fn media_picker_icon(ui: &Ui, center: Pos2, radius: f32) {
         points.map(|offset| center + offset).to_vec(),
         Stroke::new(1.5_f32, TEXT),
     ));
-}
-
-fn media_progress(ui: &mut Ui, status: &PlaybackStatus) {
-    // Reserve the footer even while idle so processing cannot move the controls below it.
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
-    let (track, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
-    let PlaybackStatus::Working(message, fraction) = status else {
-        return;
-    };
-    let label_right = if let Some(value) = fraction {
-        ui.painter()
-            .text(
-                row.right_center(),
-                Align2::RIGHT_CENTER,
-                format!("{:.0}%", value * 100.0),
-                FontId::monospace(12.0),
-                MUTED,
-            )
-            .left()
-            - 10.0
-    } else {
-        row.right()
-    };
-    paint_label(
-        ui,
-        Rect::from_min_max(row.min, pos2(label_right, row.bottom())),
-        message,
-        13.0,
-    );
-    paint_progress(ui, track, *fraction);
 }
 
 fn nav_item(ui: &mut Ui, page: Page, label: &str, selected: bool) -> Response {

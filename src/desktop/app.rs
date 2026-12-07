@@ -50,11 +50,11 @@ impl ServiceState {
     fn message(self) -> &'static str {
         match self {
             Self::Absent => "Standalone",
-            Self::Starting => "Service starting",
-            Self::Stopping => "Service stopping",
-            Self::Running => "Service running",
-            Self::Stopped => "Service stopped",
-            Self::Unavailable => "Service unavailable",
+            Self::Starting => "Starting",
+            Self::Stopping => "Stopping",
+            Self::Running => "Running",
+            Self::Stopped => "Stopped",
+            Self::Unavailable => "Unavailable",
         }
     }
 
@@ -742,8 +742,8 @@ fn configured_encoder() -> Option<PathBuf> {
         .filter(|path| path.is_absolute())
 }
 
-fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
-    Frame::new()
+fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) -> egui::Response {
+    let response = Frame::new()
         .fill(SURFACE)
         .stroke(egui::Stroke::new(1.0_f32, BORDER))
         .corner_radius(14)
@@ -751,8 +751,10 @@ fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             content(ui);
-        });
+        })
+        .response;
     ui.add_space(4.0);
+    response
 }
 
 fn heading(ui: &mut egui::Ui, text: &str) {

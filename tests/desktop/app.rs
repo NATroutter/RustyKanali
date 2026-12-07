@@ -369,7 +369,7 @@ fn processing_progress_is_at_the_bottom_of_the_display_card() {
         },
         |ctx| desktop.render_window(ctx),
     );
-    let text_position = |text: &str| {
+    let text_position = |output: &egui::FullOutput, text: &str| {
         output
             .shapes
             .iter()
@@ -379,24 +379,61 @@ fn processing_progress_is_at_the_bottom_of_the_display_card() {
             })
             .expect("expected status text")
     };
-    let playback = text_position("Processing media");
-    let service = text_position("Service running");
+    let playback = text_position(&output, "Encoding media… · 50%");
+    let service = text_position(&output, "Service · Running");
     assert!(playback.x > 186.0 && service.x > 550.0);
     assert!((playback.y - service.y).abs() < 1.0 && service.y < 54.0);
-    let progress = text_position("Encoding media…");
-    let choose = text_position("Choose media");
-    let brightness = text_position("Brightness");
-    assert!(progress.y > choose.y && progress.y < brightness.y);
-    assert!(output.shapes.iter().any(|shape| matches!(
-        &shape.shape, egui::Shape::Rect(rect) if rect.fill == ACCENT && rect.rect.height() == 6.0
-            && rect.rect.top() > progress.y && rect.rect.bottom() < brightness.y
-    )));
+    let display_card = |output: &egui::FullOutput| {
+        let heading = text_position(output, "Display");
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.fill == SURFACE && rect.rect.contains(heading) => {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .expect("expected the Display card")
+    };
+    let display = display_card(&output);
+    let choose = text_position(&output, "Choose media");
+    let slot = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect) if rect.fill == view::INSET && rect.rect.contains(choose) => {
+                Some(rect.rect)
+            }
+            _ => None,
+        })
+        .expect("expected the full-screen media slot");
+    assert!(display.bottom() - slot.bottom() <= 16.0);
+    let progress = |output: &egui::FullOutput, display: egui::Rect| {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect)
+                    if rect.fill == ACCENT
+                        && rect.rect.height() == 4.0
+                        && rect.rect.top() >= display.bottom() - 11.0
+                        && rect.rect.bottom() <= display.bottom() - 5.0 =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .expect("expected the progress bar in the Display card's bottom padding")
+    };
+    assert!(progress(&output, display).top() > slot.bottom());
     assert!(!output.shapes.iter().any(|shape| matches!(
         &shape.shape, egui::Shape::Rect(rect) if rect.fill == ACCENT && rect.rect.top() < 54.0
             && rect.rect.left() > 186.0
     )));
 
     desktop.split = true;
+    desktop.service = ServiceState::Absent;
     desktop.playback_status = PlaybackStatus::Working("Applying media…".into(), None);
     let split = ctx.run(
         egui::RawInput {
@@ -408,18 +445,12 @@ fn processing_progress_is_at_the_bottom_of_the_display_card() {
         },
         |ctx| desktop.render_window(ctx),
     );
-    let split_text_y = |label: &str| {
-        split
-            .shapes
-            .iter()
-            .find_map(|shape| match &shape.shape {
-                egui::Shape::Text(shape) if shape.galley.text() == label => Some(shape.pos.y),
-                _ => None,
-            })
-            .unwrap()
-    };
-    assert!(split_text_y("Apply split") < split_text_y("Applying media…"));
-    assert!(split_text_y("Applying media…") < split_text_y("Brightness"));
+    let split_display = display_card(&split);
+    let action = text_position(&split, "Apply split");
+    assert!(split_display.bottom() - action.y < 43.0);
+    assert!(progress(&split, split_display).top() > action.y);
+    assert!(text_position(&split, "Applying media…").y < 54.0);
+    assert!(text_position(&split, "Service · Standalone").x > 550.0);
 }
 
 #[test]
