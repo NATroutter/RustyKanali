@@ -270,6 +270,21 @@ fn split_edits_apply_automatically_once_both_sides_are_selected() {
 }
 
 #[test]
+fn verified_usb_identity_sets_playback_format_when_candidates_disagree() {
+    let ctx = egui::Context::default();
+    let mut desktop = Desktop::with_context(&ctx);
+    desktop.devices = Ok(vec![("1021", "PANORAMA SE"), ("1051", "HOLO 360")]);
+    desktop.service = ServiceState::Absent;
+    desktop.split = true;
+    assert!(desktop.can_control_display());
+    assert!(desktop.connected_format().is_none());
+    desktop.update_display_details("70\tfirmware\tapp\t\t\t1051");
+    assert_eq!(desktop.playback_format(), Format::Holo);
+    assert_eq!(desktop.brightness, Some(70));
+    assert!(!desktop.split);
+}
+
+#[test]
 fn split_controls_follow_the_connected_display_model() {
     let ctx = egui::Context::default();
     let mut desktop = Desktop::with_context(&ctx);

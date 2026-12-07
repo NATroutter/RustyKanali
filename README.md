@@ -23,7 +23,9 @@ RustyKanali discovers TRYX devices through the Windows USB printer driver. On de
 
 ## Device compatibility
 
-Recognized devices appear in **Settings → Display devices** and in the `devices` command. The current source supports full-screen media playback and brightness control for the USB IDs below. Connect one display at a time for playback control. These profiles apply to firmware that exposes the Windows USB printer interface.
+Candidate devices appear in **Settings → Display devices** and in the `devices` command. The current source supports full-screen media playback and brightness control for the USB IDs below. These profiles apply to firmware that exposes the Windows USB printer interface.
+
+RustyKanali uses the vendor and product IDs to find candidates. Before starting a playback session, the app or Windows service checks the firmware's reported TRYX product over that USB connection. If the device information query goes unanswered, the system configuration must report both the expected product and screen size. Candidates that give an unrelated reply or time out are skipped. A new session requires exactly one verified display. The firmware identity check protects against accidental USB ID collisions. A device deliberately impersonating both the USB identity and the TRYX protocol can still pass it.
 
 | TRYX model | USB ID | Media resolution | Split screen |
 | --- | --- | --- | --- |
@@ -78,9 +80,9 @@ Run `devices` to list connected TRYX models. The `inspect` and media commands us
 
 | Command | Purpose |
 | --- | --- |
-| `probe` | Find recognized TRYX display interfaces without opening them. |
-| `devices` | List recognized TRYX USB display models and their support status. |
-| `inspect` | Read DeviceInfo and the media catalog from one connected cooler. |
+| `probe` | Count candidate TRYX USB printer interfaces without opening them. |
+| `devices` | List candidate display models and their capabilities by USB ID. |
+| `inspect` | Verify a TRYX display and read its device information and media catalog. |
 | `show PATH [SECONDS\|--keepalive]` | Prepare and apply media. Optionally keep the connection open for 1–3600 seconds or until stopped. |
 | `show-image PATH [SECONDS [PAUSE_SECONDS]\|--keepalive]` | Apply a still image. An optional second duration keeps the USB connection open after Ping stops for a receive-only diagnostic. |
 | `stop` | End background playback and clear the service's saved startup playback state. |

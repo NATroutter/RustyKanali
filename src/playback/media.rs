@@ -348,19 +348,6 @@ pub fn apply_to(session: &mut Session, layout: &Layout<Prepared>) -> Result<(), 
                 .into(),
         );
     }
-    let info = query(session, 100, 500, b"\x0a\x02NA")
-        .map_err(|e| format!("DeviceInfo preflight: {e}"))?;
-    let mut product = "";
-    fields(&info, |n, value| {
-        if n == 4 {
-            product = value.string()?;
-        }
-        Ok(())
-    })?;
-    if product.is_empty() || (session.id == "1021" && product != "PASE") {
-        return Err(format!("Unexpected cooler product {product:?}."));
-    }
-
     let names = match layout {
         Layout::Full(item) => Layout::Full(item.name()),
         Layout::Split(left, right) => Layout::Split(left.name(), right.name()),
@@ -483,17 +470,6 @@ fn activate<T>(
 }
 
 pub fn display_info(session: &mut Session) -> Result<String, String> {
-    let info = query(session, 100, 500, b"\x0a\x02NA")?;
-    let mut firmware = "";
-    let mut app = "";
-    fields(&info, |field, value| {
-        match field {
-            3 => firmware = value.string()?,
-            5 => app = value.string()?,
-            _ => {}
-        }
-        Ok(())
-    })?;
     let config = query(session, 104, 504, &[])?;
     let config = if session.format == Format::Turris {
         complete_turris_config(&config, &[])?
@@ -502,14 +478,19 @@ pub fn display_info(session: &mut Session) -> Result<String, String> {
     };
     let brightness = brightness(&config)?;
     let clean = |value: &str| value.replace(['\n', '\r', '\t'], " ");
-    let mut result = format!("{brightness}\t{}\t{}", clean(firmware), clean(app));
-    if let Ok(layout) = selection(&config) {
-        for name in layout.items() {
-            result.push('\t');
-            result.push_str(&clean(name));
-        }
-    }
-    Ok(result)
+    let (first, second) = match selection(&config) {
+        Ok(Layout::Full(first)) => (first, String::new()),
+        Ok(Layout::Split(left, right)) => (left, right),
+        Err(_) => (String::new(), String::new()),
+    };
+    Ok(format!(
+        "{brightness}\t{}\t{}\t{}\t{}\t{}",
+        clean(session.info.firmware()),
+        clean(session.info.app()),
+        clean(&first),
+        clean(&second),
+        session.id
+    ))
 }
 
 pub fn set_brightness(session: &mut Session, level: u8) -> Result<String, String> {

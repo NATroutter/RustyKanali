@@ -105,6 +105,7 @@ struct CropDialog {
 }
 
 struct DisplayDetails {
+    usb_id: String,
     firmware: String,
     app: String,
 }
@@ -251,18 +252,8 @@ impl Desktop {
             self.brightness_write = None;
             self.devices = devices;
             self.service = service;
-            if let Some(format) = self.connected_format()
-                && format != self.display_format
-            {
-                self.display_format = format;
-                self.split = false;
-                self.choices = [None, None, None];
-                self.previews = [None, None, None];
-                self.active = None;
-                self.crop = None;
-                self.pending = None;
-                self.playback_status = PlaybackStatus::Idle;
-                self.move_recent = Some(CarouselMotion::new(0.0, 0.0));
+            if let Some(format) = self.connected_format() {
+                self.set_display_format(format);
             }
             self.read_display = self.can_control_display();
         }
@@ -272,18 +263,43 @@ impl Desktop {
 
     fn can_control_display(&self) -> bool {
         matches!(self.service, ServiceState::Absent | ServiceState::Running)
-            && self.connected_format().is_some()
+            && self
+                .devices
+                .as_ref()
+                .is_ok_and(|devices| !devices.is_empty())
     }
 
     fn connected_format(&self) -> Option<Format> {
-        let [(id, _)] = self.devices.as_ref().ok()?.as_slice() else {
-            return None;
-        };
-        windows::device_format(id)
+        if let Some(display) = &self.display_details {
+            return windows::device_format(&display.usb_id);
+        }
+        let mut formats = self
+            .devices
+            .as_ref()
+            .ok()?
+            .iter()
+            .filter_map(|(id, _)| windows::device_format(id));
+        let first = formats.next()?;
+        formats.all(|format| format == first).then_some(first)
     }
 
     fn playback_format(&self) -> Format {
         self.connected_format().unwrap_or(self.display_format)
+    }
+
+    fn set_display_format(&mut self, format: Format) {
+        if self.display_format == format {
+            return;
+        }
+        self.display_format = format;
+        self.split = false;
+        self.choices = [None, None, None];
+        self.previews = [None, None, None];
+        self.active = None;
+        self.crop = None;
+        self.pending = None;
+        self.playback_status = PlaybackStatus::Idle;
+        self.move_recent = Some(CarouselMotion::new(0.0, 0.0));
     }
 
     fn event(&mut self, event: Event) {
@@ -469,23 +485,42 @@ impl Desktop {
                 Some("The display returned unreadable brightness information.".into());
             return;
         };
+        let firmware = fields.next().unwrap_or("");
+        let app = fields.next().unwrap_or("");
+        let first = fields.next();
+        let second = fields.next();
+        let Some(usb_id) = fields.next() else { return };
+        let Some(format) = windows::device_format(usb_id) else {
+            self.display_error =
+                Some("The playback worker returned an unrecognized USB identity.".into());
+            return;
+        };
+        if !self
+            .devices
+            .as_ref()
+            .is_ok_and(|devices| devices.iter().any(|(id, _)| *id == usb_id))
+        {
+            // The USB device changed while the worker was checking it.
+            return;
+        }
+        self.set_display_format(format);
         self.brightness_confirmed = Some(brightness);
         if self.brightness_write.is_none() {
             self.brightness = Some(brightness);
         }
         self.display_details = Some(DisplayDetails {
-            firmware: fields.next().unwrap_or("").into(),
-            app: fields.next().unwrap_or("").into(),
+            usb_id: usb_id.into(),
+            firmware: firmware.into(),
+            app: app.into(),
         });
         self.display_error = None;
-        let format = self.playback_format();
         let from_device = |name: &str| {
             let id = name.strip_prefix("RustyKanali-")?.split('.').next()?;
             let id = u128::from_str_radix(id, 16).ok()?;
             cache::find(id).filter(|item| item.target.format == format)
         };
-        let full_or_left = fields.next().and_then(from_device);
-        let right = fields.next().and_then(from_device);
+        let full_or_left = first.and_then(from_device);
+        let right = second.and_then(from_device);
         let has_media = full_or_left.as_ref().is_some_and(|first| {
             !first.target.half || right.as_ref().is_some_and(|item| item.target.half)
         });
@@ -753,7 +788,19 @@ impl Desktop {
         };
         for (index, (id, model)) in devices.iter().enumerate() {
             ui.separator();
-            status_dot(ui, GREEN, &format!("TRYX {model} connected"));
+            let verified = self.display_details.as_ref().filter(|display| {
+                display.usb_id == *id
+                    && devices
+                        .iter()
+                        .filter(|(candidate, _)| candidate == id)
+                        .count()
+                        == 1
+            });
+            if verified.is_some() {
+                status_dot(ui, GREEN, &format!("TRYX {model} verified"));
+            } else {
+                status_dot(ui, MUTED, &format!("{model} USB ID detected"));
+            }
             egui::Grid::new(("display-device", index))
                 .min_row_height(20.0)
                 .spacing(vec2(24.0, 6.0))
@@ -772,7 +819,7 @@ impl Desktop {
                                 "Full screen"
                             },
                         );
-                        if let Some(display) = &self.display_details {
+                        if let Some(display) = verified {
                             if !display.firmware.is_empty() {
                                 detail(ui, "Firmware", &display.firmware);
                             }
@@ -783,11 +830,8 @@ impl Desktop {
                     }
                 });
         }
-        if devices.len() > 1 {
-            ui.label(
-                RichText::new("Connect one TRYX display at a time for playback control.")
-                    .color(AMBER),
-            );
+        if let Some(error) = &self.display_error {
+            ui.label(RichText::new(error).color(AMBER));
         }
     }
     fn ffmpeg_card(&mut self, ui: &mut egui::Ui) {

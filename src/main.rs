@@ -117,7 +117,7 @@ fn main() -> ExitCode {
 
 fn report_inspect() -> ExitCode {
     #[cfg(windows)]
-    let result = with_usb_deadline(8, usbprint::Session::inspect);
+    let result = with_usb_deadline(14, usbprint::Session::inspect);
     #[cfg(not(windows))]
     let result: Result<(), String> = Err("the USB query backend requires Windows".into());
 
@@ -177,8 +177,22 @@ fn play(
     persistent: bool,
     pause_seconds: u32,
 ) -> Result<(), String> {
-    let format = windows::connected_format()?;
-    if let Some(pid) = service::installed_pid()? {
+    let service_pid = service::installed_pid()?;
+    let format = windows::connected_format().or_else(|_| {
+        if let Some(pid) = service_pid {
+            let response = service::display_control(pid, None)?;
+            response
+                .rsplit('\t')
+                .next()
+                .and_then(windows::device_format)
+                .ok_or_else(|| "The playback service returned an unrecognized USB identity.".into())
+        } else {
+            with_usb_deadline(12, || {
+                usbprint::Session::open().map(|session| session.format)
+            })
+        }
+    })?;
+    if let Some(pid) = service_pid {
         if seconds.is_some() {
             return Err(
                 "Timed USB diagnostics require the Windows service to be uninstalled.".into(),

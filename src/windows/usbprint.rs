@@ -1,4 +1,5 @@
-use crate::playback::protocol::{MAX_PAYLOAD, Query};
+use crate::playback::media::Format;
+use crate::playback::protocol::{DeviceInfo, MAX_PAYLOAD, Query, fields, request, response_body};
 use std::ffi::c_void;
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
@@ -6,6 +7,8 @@ use std::ptr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
+const DISCOVERY_BUDGET: Duration = Duration::from_secs(8);
+const MAX_CANDIDATES: usize = 8;
 const FRAME_HEADER: usize = 8;
 const READ_SIZE: usize = 16 * 1024;
 const ERROR_IO_PENDING: i32 = 997;
@@ -273,13 +276,34 @@ pub struct Session {
     buffer: Vec<u8>,
     track: u64,
     pub id: &'static str,
-    pub format: crate::playback::media::Format,
+    pub format: Format,
+    pub info: DeviceInfo,
     ping: Option<bool>,
 }
 
 impl Session {
     pub fn open() -> Result<Self, String> {
-        let (id, format, path) = super::display_interface()?;
+        let interfaces = super::display_interfaces()?;
+        if interfaces.len() > MAX_CANDIDATES {
+            return Err("Too many matching USB interfaces to verify a single TRYX display.".into());
+        }
+        let timeout = QUERY_TIMEOUT.min(DISCOVERY_BUDGET / (2 * interfaces.len().max(1)) as u32);
+        unique_verified(interfaces.into_iter().map(|(id, _, format, path)| {
+            Self::open_candidate(id, format, &path, timeout).map_err(|error| {
+                format!(
+                    "Could not verify TRYX USB ID 391A:{}: {error}",
+                    id.to_ascii_uppercase()
+                )
+            })
+        }))
+    }
+
+    fn open_candidate(
+        id: &'static str,
+        format: Format,
+        path: &[u16],
+        timeout: Duration,
+    ) -> Result<Self, String> {
         // GENERIC_READ | GENERIC_WRITE, exclusive, OPEN_EXISTING, FILE_FLAG_OVERLAPPED.
         let handle = unsafe {
             CreateFileW(
@@ -309,14 +333,33 @@ impl Session {
             .map_err(|e| e.to_string())?
             .as_nanos() as u64)
             .max(1);
-        Ok(Self {
+        let mut session = Self {
             device,
             buffer: Vec::new(),
             track,
             id,
             format,
+            info: DeviceInfo::default(),
             ping: None,
-        })
+        };
+        let track = session.next_track();
+        let info =
+            session.exchange_optional(Query::DeviceInfo.request(track), timeout, |payload| {
+                verify_device_reply(id, track, payload)
+            })?;
+        session.info = match info {
+            Some(info) => info,
+            None => {
+                // Some firmware answers the system query even when DeviceInfo is silent.
+                let track = session.next_track();
+                session
+                    .exchange_optional(request(1, track, 102, b"\x0a\x02NA"), timeout, |payload| {
+                        verify_system_reply(id, format, track, payload)
+                    })?
+                    .ok_or("The device did not answer the TRYX identity queries.")?
+            }
+        };
+        Ok(session)
     }
 
     pub fn next_track(&mut self) -> u64 {
@@ -326,17 +369,20 @@ impl Session {
 
     pub fn inspect() -> Result<(), String> {
         let mut session = Self::open()?;
-        for query in [Query::DeviceInfo, Query::FileList] {
-            let track = session.next_track();
-            let lines = session
-                .exchange(query.request(track), |payload| {
-                    query.response(payload, track)
-                })
-                .map_err(|error| format!("{}: {error}", query.name()))?;
-            println!("{}", query.name());
-            for line in lines {
-                println!("  {line}");
-            }
+        println!("DeviceInfo");
+        for line in session.info.lines() {
+            println!("  {line}");
+        }
+        let query = Query::FileList;
+        let track = session.next_track();
+        let lines = session
+            .exchange(query.request(track), |payload| {
+                query.response(payload, track)
+            })
+            .map_err(|error| format!("{}: {error}", query.name()))?;
+        println!("{}", query.name());
+        for line in lines {
+            println!("  {line}");
         }
         Ok(())
     }
@@ -356,7 +402,7 @@ impl Session {
         mut stopped: impl FnMut() -> bool,
         mut heartbeat: impl FnMut(),
     ) -> Result<(), String> {
-        use crate::playback::media::{self, Format};
+        use crate::playback::media;
         if self.ping.is_none() {
             heartbeat();
             let auto =
@@ -528,6 +574,69 @@ impl Session {
         }
     }
 }
+
+fn unique_verified<T>(candidates: impl Iterator<Item = Result<T, String>>) -> Result<T, String> {
+    let mut verified = None;
+    let mut first_error = None;
+    for candidate in candidates {
+        match candidate {
+            Ok(device) if verified.is_none() => verified = Some(device),
+            Ok(_) => return Err("More than one TRYX display was verified. Connect one display at a time for playback control.".into()),
+            Err(error) => { first_error.get_or_insert(error); }
+        }
+    }
+    verified.ok_or_else(|| {
+        first_error.unwrap_or_else(|| "No recognized TRYX display connected.".into())
+    })
+}
+
+fn verify_device_reply(id: &str, track: u64, payload: &[u8]) -> Result<Option<DeviceInfo>, String> {
+    let Some(body) = response_body(payload, track, 500, false)? else {
+        return Ok(None);
+    };
+    let info = DeviceInfo::read(body)?;
+    if !super::matches_product(id, info.product()) {
+        return Err("The reported TRYX product does not match this USB ID.".into());
+    }
+    Ok(Some(info))
+}
+
+fn verify_system_reply(
+    id: &str,
+    format: Format,
+    track: u64,
+    payload: &[u8],
+) -> Result<Option<DeviceInfo>, String> {
+    let Some(body) = response_body(payload, track, 502, false)? else {
+        return Ok(None);
+    };
+    let mut product = "";
+    let mut size = (0, 0);
+    fields(body, |field, value| {
+        match field {
+            1 => product = value.string()?,
+            12 => fields(value.bytes()?, |field, value| {
+                match field {
+                    1 => size.0 = value.integer()?,
+                    2 => size.1 = value.integer()?,
+                    _ => {}
+                }
+                Ok(())
+            })?,
+            _ => {}
+        }
+        Ok(())
+    })?;
+    let (width, height) = format.dimensions();
+    if !super::matches_product(id, product) || size != (u64::from(width), u64::from(height)) {
+        return Err("The reported TRYX product or screen size does not match this USB ID.".into());
+    }
+    Ok(Some(DeviceInfo::from_product(product)))
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/usbprint.rs"]
+mod tests;
 
 fn send(output: &mut Operation<'_>, deadline: Instant) -> Result<(), String> {
     output

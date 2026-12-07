@@ -434,23 +434,13 @@ fn read_reply(mut pipe: File) -> Result<String, String> {
 }
 
 pub fn apply(pid: u32, prepared: &Prepared, keep: bool) -> Result<(), String> {
-    check_device_support(pid)?;
+    require_identity_check(pid)?;
     let (kind, bytes) = prepared.wire();
     request(pid, 1, kind, keep, bytes).map(drop)
 }
 
 pub fn apply_layout(pid: u32, layout: &Layout<Prepared>) -> Result<(), String> {
-    check_device_support(pid)?;
-    match request(pid, 4, 0, false, &[]) {
-        Ok(_) => {}
-        Err(error) if error == "Unsupported playback service request." => {
-            return match layout {
-                Layout::Full(item) => apply(pid, item, true),
-                Layout::Split(_, _) => Err("Split playback requires the current RustyKanali service. Reinstall it from Settings.".into()),
-            };
-        }
-        Err(error) => return Err(error),
-    }
+    require_identity_check(pid)?;
     let mut pipe = connect(PIPE, pid)?;
     let count = layout.items().count() as u8;
     pipe.write_all(&header(3, count, true, layout.wire_len()))
@@ -460,31 +450,19 @@ pub fn apply_layout(pid: u32, layout: &Layout<Prepared>) -> Result<(), String> {
 }
 
 pub fn display_control(pid: u32, level: Option<u8>) -> Result<String, String> {
-    check_device_support(pid)?;
+    require_identity_check(pid)?;
     let (command, kind) = level.map_or((5, 0), |level| (6, level));
-    request(pid, command, kind, false, &[]).map_err(|error| {
+    request(pid, command, kind, false, &[])
+}
+
+fn require_identity_check(pid: u32) -> Result<(), String> {
+    request(pid, 9, 0, false, &[]).map(drop).map_err(|error| {
         if error == "Unsupported playback service request." {
-            "Display controls require the current RustyKanali service. Reinstall it from Settings."
-                .into()
+            "USB identity verification requires the current RustyKanali service. Reinstall it from Settings.".into()
         } else {
             error
         }
     })
-}
-
-fn check_device_support(pid: u32) -> Result<(), String> {
-    let (id, _, _) = crate::windows::display_interface()?;
-    if id != "1021" {
-        request(pid, 8, 0, false, &[]).map_err(|error| {
-            if error == "Unsupported playback service request." {
-                "This display requires the current RustyKanali service. Reinstall it from Settings."
-                    .into()
-            } else {
-                error
-            }
-        })?;
-    }
-    Ok(())
 }
 
 pub fn stop_playback() -> Result<(), String> {
@@ -631,7 +609,7 @@ fn handle_client(pipe: &mut File, send: &SyncSender<Job>) -> Option<Result<Strin
     read_pipe(pipe, &mut header, deadline).ok()?;
     let size = u32::from_le_bytes(header[3..].try_into().unwrap()) as usize;
     let action = match header[..3] {
-        [4 | 8, 0, 0] if size == 0 => return Some(Ok(String::new())),
+        [4 | 8 | 9, 0, 0] if size == 0 => return Some(Ok(String::new())),
         [5, 0, 0] if size == 0 => Action::Display(None),
         [6, level @ 0..=100, 0] if size == 0 => Action::Display(Some(level)),
         [7, 0, 0] if size == 0 => Action::Restore,
@@ -745,7 +723,7 @@ pub(crate) fn playback(
                     let _ = reply.send(result.map(|()| String::new()));
                 }
                 Action::Display(level) => {
-                    let result = crate::with_usb_deadline(13, || {
+                    let result = crate::with_usb_deadline(25, || {
                         let mut temporary;
                         let display = match session.as_mut() {
                             Some(session) => session,
@@ -765,8 +743,8 @@ pub(crate) fn playback(
                     resume = true;
                     let result = (|| {
                         save_resume(true)?;
-                        if session.is_none() && crate::windows::count_display_interfaces()? != 1 {
-                            // Keep the restore pending until a single supported display connects.
+                        if session.is_none() && crate::windows::count_display_interfaces()? == 0 {
+                            // Keep the restore pending until a candidate display connects.
                             return Ok(());
                         }
                         resume = restore_session(&mut session)?;
@@ -787,7 +765,7 @@ pub(crate) fn playback(
             }
         } else if resume
             && session.is_none()
-            && crate::windows::count_display_interfaces().is_ok_and(|count| count == 1)
+            && crate::windows::count_display_interfaces().is_ok_and(|count| count > 0)
         {
             match restore_session(&mut session) {
                 Ok(restored) => {
@@ -852,7 +830,7 @@ fn restore_session(
     session: &mut Option<crate::windows::usbprint::Session>,
 ) -> Result<bool, String> {
     if session.is_none() {
-        *session = crate::with_usb_deadline(13, media::resume)?;
+        *session = crate::with_usb_deadline(25, media::resume)?;
     }
     Ok(session.is_some())
 }

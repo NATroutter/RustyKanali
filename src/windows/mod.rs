@@ -64,18 +64,29 @@ pub fn count_display_interfaces() -> Result<usize, String> {
 }
 
 pub fn connected_format() -> Result<Format, String> {
-    display_interface().map(|(_, format, _)| format)
+    let interfaces = display_interfaces()?;
+    let mut formats = interfaces.into_iter().map(|(_, _, format, _)| format);
+    let first = formats
+        .next()
+        .ok_or("No recognized TRYX display connected.")?;
+    if formats.any(|format| format != first) {
+        return Err("Multiple display profiles detected. Connect one display or use Playback to verify the connected device.".into());
+    }
+    Ok(first)
 }
 
-pub fn display_interface() -> Result<(&'static str, Format, Vec<u16>), String> {
-    let mut interfaces = display_interfaces()?;
-    match interfaces.len() {
-        0 => Err("No recognized TRYX display connected.".into()),
-        1 => {
-            let (id, _, format, path) = interfaces.pop().unwrap();
-            Ok((id, format, path))
-        }
-        _ => Err("Connect one TRYX display at a time for playback control.".into()),
+fn matches_product(id: &str, product: &str) -> bool {
+    let product = product.trim().to_ascii_uppercase();
+    let product = product.strip_prefix("TRYX ").unwrap_or(&product);
+    match id {
+        "1011" | "10b1" => matches!(product, "PANO" | "PANORAMA" | "PANORAMA ARGB"),
+        "1021" | "1061" => matches!(product, "PASE" | "PANORAMA SE"),
+        "1031" | "10a1" => matches!(product, "PAWB" | "PANORAMA WB"),
+        "1041" => matches!(product, "HICU" | "STAGE" | "STAGE ARGB 360"),
+        "1051" => matches!(product, "HOLO" | "HOLO 360" | "HOLO ARGB 360"),
+        "1071" => matches!(product, "PASEV2" | "PASE V2" | "PANORAMA SE V2"),
+        "2011" => matches!(product, "TURRIS" | "TURRIS 620"),
+        _ => false,
     }
 }
 

@@ -28,7 +28,7 @@ impl Query {
         };
         response_body(payload, track, expected, false)?
             .map(|body| match self {
-                Self::DeviceInfo => device_info(body),
+                Self::DeviceInfo => DeviceInfo::read(body).map(|info| info.lines()),
                 Self::FileList => file_list(body),
             })
             .transpose()
@@ -131,22 +131,55 @@ pub fn check_periodic_response(payload: &[u8]) -> Result<bool, String> {
     Ok(accepted)
 }
 
-fn device_info(body: &[u8]) -> Result<Vec<String>, String> {
-    let labels = ["OS", "OS version", "Firmware", "Product", "Device app"];
-    let mut lines = Vec::new();
-    fields(body, |number, value| {
-        if let 1..=5 = number {
-            let value = value.string()?;
-            if !value.is_empty() {
-                lines.push(format!("{}: {value:?}", labels[number as usize - 1]));
-            }
-        }
-        Ok(())
-    })?;
-    if lines.is_empty() {
-        return Err("DeviceInfo contained no product or version information".into());
+#[derive(Default)]
+pub struct DeviceInfo {
+    fields: [Option<String>; 5],
+}
+
+impl DeviceInfo {
+    #[cfg(windows)]
+    pub fn from_product(product: &str) -> Self {
+        let mut info = Self::default();
+        info.fields[3] = Some(product.to_owned());
+        info
     }
-    Ok(lines)
+
+    pub fn read(body: &[u8]) -> Result<Self, String> {
+        let mut info = [const { None }; 5];
+        fields(body, |number, value| {
+            if let 1..=5 = number {
+                once(&mut info[number as usize - 1], value.string()?.to_owned())?;
+            }
+            Ok(())
+        })?;
+        if info.iter().flatten().all(String::is_empty) {
+            return Err("DeviceInfo contained no product or version information".into());
+        }
+        Ok(Self { fields: info })
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        ["OS", "OS version", "Firmware", "Product", "Device app"]
+            .into_iter()
+            .zip(&self.fields)
+            .filter_map(|(label, value)| {
+                let value = value.as_deref().filter(|value| !value.is_empty())?;
+                Some(format!("{label}: {value:?}"))
+            })
+            .collect()
+    }
+
+    pub fn product(&self) -> &str {
+        self.fields[3].as_deref().unwrap_or_default()
+    }
+
+    pub fn firmware(&self) -> &str {
+        self.fields[2].as_deref().unwrap_or_default()
+    }
+
+    pub fn app(&self) -> &str {
+        self.fields[4].as_deref().unwrap_or_default()
+    }
 }
 
 pub struct MediaEntry<'a> {
