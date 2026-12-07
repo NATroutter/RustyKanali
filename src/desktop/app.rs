@@ -804,14 +804,15 @@ impl Desktop {
         ui.add_space(12.0);
         card(ui, |ui| self.device_card(ui));
         card(ui, |ui| self.general_card(ui));
+        card(ui, |ui| self.service_card(ui));
         card(ui, |ui| self.ffmpeg_card(ui));
     }
 
-    fn general_card(&mut self, ui: &mut egui::Ui) {
-        section(ui, "General");
-        settings_row(ui, "Windows service", |ui| {
+    fn service_card(&mut self, ui: &mut egui::Ui) {
+        section(ui, "Windows service");
+        let idle = !self.service_busy && !self.work_busy;
+        settings_row(ui, "Installation", |ui| {
             let action = self.service.action();
-            let idle = !self.service_busy && !self.work_busy;
             let title = match (self.service_busy, action) {
                 (true, _) => "Working…",
                 (_, Some(true)) => "Install service",
@@ -829,37 +830,34 @@ impl Desktop {
                     ServiceChange::Uninstall
                 });
             }
-            let manual = match self.service {
-                ServiceState::Running | ServiceState::Stopping => {
-                    Some(("Stop service", ServiceChange::Stop))
-                }
-                ServiceState::Stopped | ServiceState::Starting => {
-                    Some(("Start service", ServiceChange::Start))
-                }
-                _ => None,
-            };
-            if let Some((title, change)) = manual
-                && ui
-                    .add_enabled(idle && action.is_some(), egui::Button::new(title))
-                    .clicked()
-            {
+        });
+        ui.separator();
+        settings_row(ui, "Service control", |ui| {
+            let (title, change) =
+                if matches!(self.service, ServiceState::Running | ServiceState::Stopping) {
+                    ("Stop service", ServiceChange::Stop)
+                } else {
+                    ("Start service", ServiceChange::Start)
+                };
+            let enabled =
+                idle && matches!(self.service, ServiceState::Running | ServiceState::Stopped);
+            if ui.add_enabled(enabled, egui::Button::new(title)).clicked() {
                 self.change_service(change);
             }
         });
-        if self.service.installed() {
-            ui.separator();
-            let label = "Start service with Windows";
-            settings_row(ui, label, |ui| {
-                if let Some(enabled) = self.service_autostart {
-                    if toggle_switch(ui, label, enabled, !self.service_busy && !self.work_busy) {
-                        self.change_service(ServiceChange::Startup(!enabled));
-                    }
-                } else {
-                    ui.label(RichText::new("Unavailable").color(MUTED));
-                }
-            });
-        }
         ui.separator();
+        let label = "Start service with Windows";
+        settings_row(ui, label, |ui| {
+            let on = self.service.installed() && self.service_autostart == Some(true);
+            let enabled = idle && self.service.installed() && self.service_autostart.is_some();
+            if toggle_switch(ui, label, on, enabled) {
+                self.change_service(ServiceChange::Startup(!on));
+            }
+        });
+    }
+
+    fn general_card(&mut self, ui: &mut egui::Ui) {
+        section(ui, "General");
         settings_row(ui, "App shortcut", |ui| {
             if ui
                 .add_enabled(!self.shortcut_busy, egui::Button::new("Create shortcut…"))

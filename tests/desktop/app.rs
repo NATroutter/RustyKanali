@@ -114,8 +114,10 @@ fn settings_page_renders_with_the_embedded_logo_and_native_widgets() {
     assert!(text_pos("Display devices").y < text_pos("General").y);
     assert!(text_pos("General").y < text_pos("App shortcut").y);
     assert!(text_pos("App shortcut").y < text_pos("Automatic update checks").y);
-    assert!(text_pos("Automatic update checks").y < text_pos("FFmpeg").y);
-    assert!(text_pos("Install service").x > text_pos("Windows service").x);
+    assert!(text_pos("Automatic update checks").y < text_pos("Windows service").y);
+    assert!(text_pos("Windows service").y < text_pos("Install service").y);
+    assert!(text_pos("Start service with Windows").y < text_pos("FFmpeg").y);
+    assert!(text_pos("Install service").x > text_pos("Installation").x);
     assert!(text_pos("Create shortcut…").x > text_pos("App shortcut").x);
     assert!(text_pos("Check now").x > text_pos("Automatic update checks").x);
     assert_eq!(ServiceState::Absent.action(), Some(true));
@@ -317,29 +319,49 @@ fn settings_show_display_selection_only_for_multiple_verified_displays() {
 
 #[test]
 fn service_controls_follow_installation_and_running_state() {
+    use egui::accesskit::Role;
+
     let ctx = egui::Context::default();
+    ctx.enable_accesskit();
     let mut desktop = Desktop::with_context(&ctx);
     let mut render = |service| {
         desktop.service = service;
         desktop.service_autostart = Some(false);
         ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| desktop.general_card(ui));
+            egui::CentralPanel::default().show(ctx, |ui| desktop.service_card(ui));
         })
     };
-    let has_text = |output: &egui::FullOutput, label| {
-        output.shapes.iter().any(
-            |shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label),
-        )
+    let disabled = |output: &egui::FullOutput, label, role| {
+        output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.label() == Some(label) && node.role() == role).then_some(node.is_disabled())
+            })
+            .unwrap_or_else(|| panic!("expected a service control named {label}"))
     };
     let absent = render(ServiceState::Absent);
-    assert!(has_text(&absent, "Install service"));
-    assert!(!has_text(&absent, "Start service with Windows"));
+    assert!(!disabled(&absent, "Install service", Role::Button));
+    assert!(disabled(&absent, "Start service", Role::Button));
+    assert!(disabled(
+        &absent,
+        "Start service with Windows",
+        Role::CheckBox
+    ));
     let stopped = render(ServiceState::Stopped);
-    assert!(has_text(&stopped, "Start service"));
-    assert!(has_text(&stopped, "Start service with Windows"));
+    assert!(!disabled(&stopped, "Start service", Role::Button));
+    assert!(!disabled(
+        &stopped,
+        "Start service with Windows",
+        Role::CheckBox
+    ));
     let running = render(ServiceState::Running);
-    assert!(has_text(&running, "Stop service"));
-    assert!(has_text(&running, "Uninstall service"));
+    assert!(!disabled(&running, "Stop service", Role::Button));
+    assert!(!disabled(&running, "Uninstall service", Role::Button));
 }
 
 #[test]
@@ -779,9 +801,9 @@ fn vertical_scrollbar_stays_at_the_edge_of_the_content_pane() {
     };
     for width in [700.0, 1500.0] {
         // Egui uses the previous frame's overflow state while laying out the scroll area.
-        let _ = render(width, 1100.0);
-        let tall = render(width, 1100.0);
-        assert!(scroll_track(&tall, 1100.0).is_none());
+        let _ = render(width, 1320.0);
+        let tall = render(width, 1320.0);
+        assert!(scroll_track(&tall, 1320.0).is_none());
         let _ = render(width, 510.0);
         let short = render(width, 510.0);
         let track = scroll_track(&short, 510.0).expect("short window should show a scroll track");
