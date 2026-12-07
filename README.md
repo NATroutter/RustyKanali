@@ -66,7 +66,7 @@ Standalone playback stops when the app closes and resumes the saved RustyKanali 
 
 The service runs under LocalService and checks the selected display's layout and media catalog before resuming playback. In **Settings → Windows service**, the manual **Start service** or **Stop service** button and the **Start service with Windows** switch become available after installation. Automatic startup is on by default and starts the service before sign-in. Turn it off to use manual startup. Windows asks for administrator approval for service changes, including changing the selected display while the service is stopped.
 
-When you launch a newer RustyKanali build, the app updates the installed Windows service in place using that build's executable. Approve the Windows administrator prompt if it appears. The service keeps its startup setting and selected display. A running service restarts to resume playback, and a stopped service stays stopped. GitHub release checks continue to work independently.
+When you launch a newer RustyKanali build, the app updates the installed Windows service in place using that build's executable. Approve the Windows administrator prompt if it appears. The service keeps its startup setting and selected display. The update restarts running services and recovers automatic services that exited with an error. A service you stopped manually stays stopped. Windows retries unexpected service exits so playback can reconnect when the display is available. GitHub release checks continue to work independently.
 
 ## Command line
 

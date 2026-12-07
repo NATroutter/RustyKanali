@@ -282,6 +282,7 @@ fn with_usb_watchdog<T>(seconds: u64, work: impl FnOnce(&std::sync::mpsc::Sender
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     eprintln!("Windows USB driver exceeded the {seconds}-second deadline.");
+                    service::report_watchdog_shutdown();
                     std::process::exit(1);
                 }
             }

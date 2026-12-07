@@ -9,15 +9,19 @@ use std::time::{Duration, Instant};
 
 use super::usbprint::{self, Session};
 use crate::playback::media::{self, Layout, Prepared};
+use windows_sys::Win32::Foundation::ERROR_SERVICE_ALREADY_RUNNING;
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
     RegCloseKey, RegCreateKeyExW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
 };
 use windows_sys::Win32::System::Services::{
-    ChangeServiceConfigW, QUERY_SERVICE_CONFIGW, QueryServiceConfigW, SERVICE_AUTO_START,
-    SERVICE_CHANGE_CONFIG, SERVICE_DEMAND_START, SERVICE_NO_CHANGE, SERVICE_QUERY_CONFIG,
-    SERVICE_START, SERVICE_STOP,
+    ChangeServiceConfig2W, ChangeServiceConfigW, QUERY_SERVICE_CONFIGW, QueryServiceConfig2W,
+    QueryServiceConfigW, QueryServiceStatusEx, SC_ACTION, SC_ACTION_RESTART,
+    SC_STATUS_PROCESS_INFO, SERVICE_AUTO_START, SERVICE_CHANGE_CONFIG,
+    SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_DEMAND_START,
+    SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_FAILURE_ACTIONSW, SERVICE_NO_CHANGE,
+    SERVICE_QUERY_CONFIG, SERVICE_START, SERVICE_STATUS_PROCESS, SERVICE_STOP,
 };
 
 #[path = "service_update.rs"]
@@ -75,13 +79,6 @@ unsafe extern "system" {
     fn SetServiceStatus(handle: RawHandle, status: *const ServiceStatus) -> i32;
     fn OpenSCManagerW(machine: *const u16, database: *const u16, access: u32) -> RawHandle;
     fn OpenServiceW(manager: RawHandle, name: *const u16, access: u32) -> RawHandle;
-    fn QueryServiceStatusEx(
-        service: RawHandle,
-        info: u32,
-        buffer: *mut u32,
-        size: u32,
-        needed: *mut u32,
-    ) -> i32;
     fn CloseServiceHandle(handle: RawHandle) -> i32;
     fn CreateServiceW(
         manager: RawHandle,
@@ -161,6 +158,13 @@ unsafe extern "system" fn control(command: u32, _: u32, _: RawHandle, _: RawHand
 
 fn stopping() -> bool {
     STOPPING.load(Ordering::Acquire)
+}
+
+pub(crate) fn report_watchdog_shutdown() {
+    if stopping() && !STATUS.load(Ordering::Acquire).is_null() {
+        // A blocked driver must not turn a requested stop into a crash recovery.
+        report(1, 0, 0);
+    }
 }
 
 fn report(state: u32, errors: u32, progress: u32) {
@@ -346,6 +350,10 @@ pub fn installed_pid() -> Result<Option<u32>, String> {
 }
 
 pub fn service_state() -> Result<Option<(u32, u32)>, String> {
+    Ok(service_status()?.map(|status| (status.dwCurrentState, status.dwProcessId)))
+}
+
+fn service_status() -> Result<Option<SERVICE_STATUS_PROCESS>, String> {
     let manager = ScHandle(unsafe { OpenSCManagerW(null(), null(), 1) });
     if manager.0.is_null() {
         return Err(io::Error::last_os_error().to_string());
@@ -360,12 +368,21 @@ pub fn service_state() -> Result<Option<(u32, u32)>, String> {
         };
     }
     let service = ScHandle(service);
-    let mut buffer = [0_u32; 9];
+    let mut status = SERVICE_STATUS_PROCESS::default();
     let mut needed = 0;
-    if unsafe { QueryServiceStatusEx(service.0, 0, buffer.as_mut_ptr(), 36, &mut needed) } == 0 {
+    if unsafe {
+        QueryServiceStatusEx(
+            service.0,
+            SC_STATUS_PROCESS_INFO,
+            (&mut status as *mut SERVICE_STATUS_PROCESS).cast(),
+            size_of::<SERVICE_STATUS_PROCESS>() as u32,
+            &mut needed,
+        )
+    } == 0
+    {
         return Err(io::Error::last_os_error().to_string());
     }
-    Ok(Some((buffer[1], buffer[7])))
+    Ok(Some(status))
 }
 
 fn last_error() -> String {
@@ -509,6 +526,76 @@ fn set_automatic_startup(enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn ensure_service_recovery() -> Result<(), String> {
+    let service = open_installed(SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG | SERVICE_START)?;
+    let mut needed = 0;
+    unsafe {
+        QueryServiceConfig2W(
+            service.0,
+            SERVICE_CONFIG_FAILURE_ACTIONS,
+            null_mut(),
+            0,
+            &mut needed,
+        )
+    };
+    if needed < size_of::<SERVICE_FAILURE_ACTIONSW>() as u32 || needed > 8192 {
+        return Err(last_error());
+    }
+    let mut buffer = vec![0_usize; (needed as usize).div_ceil(size_of::<usize>())];
+    let config = buffer.as_mut_ptr().cast::<SERVICE_FAILURE_ACTIONSW>();
+    if unsafe {
+        QueryServiceConfig2W(
+            service.0,
+            SERVICE_CONFIG_FAILURE_ACTIONS,
+            config.cast(),
+            needed,
+            &mut needed,
+        )
+    } == 0
+    {
+        return Err(last_error());
+    }
+    if unsafe { (*config).cActions } != 0 {
+        return Ok(());
+    }
+
+    let flags = SERVICE_FAILURE_ACTIONS_FLAG {
+        fFailureActionsOnNonCrashFailures: 1,
+    };
+    let mut actions = [5_000, 15_000, 60_000].map(|delay| SC_ACTION {
+        Type: SC_ACTION_RESTART,
+        Delay: delay,
+    });
+    let recovery = SERVICE_FAILURE_ACTIONSW {
+        dwResetPeriod: 3600,
+        lpRebootMsg: null_mut(),
+        lpCommand: null_mut(),
+        cActions: actions.len() as u32,
+        lpsaActions: actions.as_mut_ptr(),
+    };
+    if unsafe {
+        ChangeServiceConfig2W(
+            service.0,
+            SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+            (&flags as *const SERVICE_FAILURE_ACTIONS_FLAG).cast(),
+        )
+    } == 0
+        || unsafe {
+            ChangeServiceConfig2W(
+                service.0,
+                SERVICE_CONFIG_FAILURE_ACTIONS,
+                (&recovery as *const SERVICE_FAILURE_ACTIONSW).cast(),
+            )
+        } == 0
+    {
+        return Err(format!(
+            "Could not configure Windows service recovery. {}",
+            last_error()
+        ));
+    }
+    Ok(())
+}
+
 fn installed_executable() -> Result<std::path::PathBuf, String> {
     Ok(crate::settings::program_files()
         .map_err(|error| error.to_string())?
@@ -558,6 +645,7 @@ fn install_service(preferred: Option<&str>) -> Result<(), String> {
     }
     let handle = ScHandle(handle);
     ensure_service_settings().map_err(|error| error.to_string())?;
+    ensure_service_recovery()?;
     if let Some(key) = preferred {
         save_preferred_display(key).map_err(|error| error.to_string())?;
     }
@@ -569,6 +657,7 @@ fn install_service(preferred: Option<&str>) -> Result<(), String> {
 fn start_installed_service(preferred: Option<&str>) -> Result<(), String> {
     let handle = open_installed(SERVICE_START)?;
     ensure_service_settings().map_err(|error| error.to_string())?;
+    ensure_service_recovery()?;
     if let Some(key) = preferred {
         save_preferred_display(key).map_err(|error| error.to_string())?;
     }
@@ -581,7 +670,10 @@ fn start_service(handle: &ScHandle, restore: bool) -> Result<u32, String> {
     let mode = wide(if restore { "restore" } else { "start" });
     let args = [name.as_ptr(), mode.as_ptr()];
     if unsafe { StartServiceW(handle.0, args.len() as u32, args.as_ptr()) } == 0 {
-        return Err(format!("The service could not start. {}", last_error()));
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(ERROR_SERVICE_ALREADY_RUNNING as i32) {
+            return Err(format!("The service could not start. {error}"));
+        }
     }
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -871,7 +963,6 @@ fn serve(restore_on_install: bool) -> io::Result<()> {
         }
         Ok(())
     })();
-    STOPPING.store(true, Ordering::Release);
     drop(send);
     let mut progress = 1;
     while !worker.is_finished() {

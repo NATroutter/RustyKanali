@@ -15,7 +15,10 @@ use windows_sys::Win32::System::LibraryLoader::{
     FindResourceW, LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE, LoadLibraryExW,
     LoadResource, LockResource, SizeofResource,
 };
-use windows_sys::Win32::System::Services::{SERVICE_DISABLED, SERVICE_START, SERVICE_STOP};
+use windows_sys::Win32::System::Services::{
+    SERVICE_AUTO_START, SERVICE_DISABLED, SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING,
+    SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED,
+};
 
 pub(super) const BUILD_ID: &str = concat!(
     "RustyKanali ",
@@ -312,10 +315,14 @@ pub fn apply() -> Result<(), String> {
         return Err("The staged service executable does not match the running app.".into());
     }
     super::ensure_service_settings().map_err(|error| error.to_string())?;
+    super::ensure_service_recovery()?;
     let service = super::open_installed(SERVICE_START | SERVICE_STOP)?;
-    let was_running = running_state()?;
+    let status = stable_status()?;
+    let startup = super::with_service_config(|config| Ok(config.dwStartType))?;
+    let was_running = status.dwCurrentState == SERVICE_RUNNING;
+    let start_after_update = should_start_after_update(&status, startup);
     if was_running {
-        if super::with_service_config(|config| Ok(config.dwStartType == SERVICE_DISABLED))? {
+        if startup == SERVICE_DISABLED {
             return Err("The running service is disabled in Windows and could not be restarted after updating.".into());
         }
         super::stop_service(&service)?;
@@ -326,7 +333,7 @@ pub fn apply() -> Result<(), String> {
             .publish(&destination)
             .map_err(|error| error.to_string())?;
         published = true;
-        if was_running {
+        if start_after_update {
             let pid = super::start_service(&service, false)?;
             let build = super::request(pid, 12, 0, false, &[])?;
             if build != BUILD_ID {
@@ -337,7 +344,7 @@ pub fn apply() -> Result<(), String> {
     })();
     if let Err(error) = result {
         let recovered = (|| {
-            if published && was_running {
+            if published && start_after_update {
                 super::stop_service(&service)?;
             }
             if published && !files.backup.exists() {
@@ -364,13 +371,26 @@ pub fn apply() -> Result<(), String> {
     Ok(())
 }
 
-fn running_state() -> Result<bool, String> {
+fn should_start_after_update(status: &SERVICE_STATUS_PROCESS, startup: u32) -> bool {
+    status.dwCurrentState == SERVICE_RUNNING
+        || (status.dwCurrentState == SERVICE_STOPPED
+            && status.dwWin32ExitCode != 0
+            && startup == SERVICE_AUTO_START)
+}
+
+fn stable_status() -> Result<SERVICE_STATUS_PROCESS, String> {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        match super::service_state()? {
-            Some((4, _)) => return Ok(true),
-            Some((1, _)) => return Ok(false),
-            Some((2 | 3, _)) if Instant::now() < deadline => {
+        match super::service_status()? {
+            Some(status) if matches!(status.dwCurrentState, SERVICE_RUNNING | SERVICE_STOPPED) => {
+                return Ok(status);
+            }
+            Some(status)
+                if matches!(
+                    status.dwCurrentState,
+                    SERVICE_START_PENDING | SERVICE_STOP_PENDING
+                ) && Instant::now() < deadline =>
+            {
                 std::thread::sleep(Duration::from_millis(100))
             }
             _ => return Err("The service did not reach a stable state for the update.".into()),

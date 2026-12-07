@@ -15,6 +15,25 @@ fn service_build_versions_are_checked_before_build_time() {
 }
 
 #[test]
+fn updater_recovers_failed_automatic_services_and_honors_manual_stops() {
+    use windows_sys::Win32::Foundation::ERROR_PROCESS_ABORTED;
+    use windows_sys::Win32::System::Services::SERVICE_DEMAND_START;
+
+    let mut status = SERVICE_STATUS_PROCESS {
+        dwCurrentState: SERVICE_STOPPED,
+        ..Default::default()
+    };
+    assert!(!should_start_after_update(&status, SERVICE_AUTO_START));
+    status.dwWin32ExitCode = ERROR_PROCESS_ABORTED;
+    assert!(should_start_after_update(&status, SERVICE_AUTO_START));
+    assert!(!should_start_after_update(&status, SERVICE_DEMAND_START));
+    assert!(!should_start_after_update(&status, SERVICE_DISABLED));
+    status.dwCurrentState = SERVICE_RUNNING;
+    status.dwWin32ExitCode = 0;
+    assert!(should_start_after_update(&status, SERVICE_DEMAND_START));
+}
+
+#[test]
 fn upgrade_replacement_can_restore_the_exact_previous_file() {
     let tag = SystemTime::now()
         .duration_since(UNIX_EPOCH)
