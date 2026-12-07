@@ -20,7 +20,11 @@ use crate::playback::{
     media::Layout,
     render::{self, Preview},
 };
-use crate::windows::{service, usbprint::PlaybackStop};
+use crate::windows::{
+    self,
+    service::{self, ServiceChange},
+    usbprint::{self, PlaybackStop, VerifiedDisplay},
+};
 
 use super::{
     cache::{self, Recent},
@@ -35,6 +39,8 @@ pub enum Event {
     StandaloneLink(Result<bool, String>),
     StandaloneExited(bool),
     DisplayDone(Option<u8>, Result<String, String>),
+    DisplayListDone(u64, Result<DisplayList, String>),
+    DisplaySelected(String, Result<(), String>),
     ShortcutDone(Result<PathBuf, String>),
     UpdateChecked {
         manual: bool,
@@ -44,7 +50,7 @@ pub enum Event {
     DownloadDone(Result<(), String>),
     FfmpegCheck(Result<(), String>),
     ServiceDone {
-        install: bool,
+        change: ServiceChange,
         result: Result<(), String>,
     },
 }
@@ -72,6 +78,51 @@ pub struct Applied {
 pub enum Work {
     Apply(Box<Layout<Choice>>),
     Display(Option<u8>),
+    ListDisplays(u64),
+    SelectDisplay(String),
+}
+
+#[derive(Default)]
+pub struct DisplayList {
+    pub selected: Option<String>,
+    pub active: Option<String>,
+    pub verified: Vec<VerifiedDisplay>,
+}
+
+impl DisplayList {
+    fn parse(list: &str) -> Result<Self, String> {
+        let mut fields = list.split('\t');
+        let mut selection = || match fields.next() {
+            Some("") => Ok(None),
+            Some(key) if usbprint::valid_display_key(key) => Ok(Some(key.to_owned())),
+            _ => Err("The playback worker returned an invalid display list.".to_owned()),
+        };
+        let selected = selection()?;
+        let active = selection()?;
+        let mut verified = Vec::new();
+        while let Some(id) = fields.next() {
+            let Some(key) = fields.next().filter(|key| usbprint::valid_display_key(key)) else {
+                return Err("The playback worker returned an invalid display key.".into());
+            };
+            if windows::device_format(id).is_none() {
+                return Err("The playback worker returned an unrecognized USB identity.".into());
+            }
+            verified.push(VerifiedDisplay {
+                id: id.into(),
+                key: key.into(),
+            });
+        }
+        verified.sort_unstable_by(|a, b| (&a.id, &a.key).cmp(&(&b.id, &b.key)));
+        Ok(Self {
+            selected,
+            active,
+            verified,
+        })
+    }
+
+    pub fn current(&self) -> Option<&str> {
+        self.selected.as_deref().or(self.active.as_deref())
+    }
 }
 
 #[derive(Clone)]
@@ -115,6 +166,16 @@ pub fn playback_worker(events: &Events) -> Sender<Work> {
                 Work::Display(level) => {
                     let result = display_control(level, &mut standalone, &events);
                     events.send(Event::DisplayDone(level, result));
+                }
+                Work::ListDisplays(generation) => {
+                    events.send(Event::DisplayListDone(
+                        generation,
+                        display_list(&mut standalone, &events),
+                    ));
+                }
+                Work::SelectDisplay(key) => {
+                    let result = select_display(&key, &mut standalone, &events);
+                    events.send(Event::DisplaySelected(key, result));
                 }
             }
         }
@@ -230,6 +291,75 @@ fn display_control(
             standalone_request(standalone, events, |input| input.write_all(&header))
         }
     }
+}
+
+fn display_list(
+    standalone: &mut Option<Standalone>,
+    events: &Events,
+) -> Result<DisplayList, String> {
+    let list = match service::service_state()? {
+        Some((4, pid)) if pid != 0 => service::display_list(pid),
+        None => standalone_request(standalone, events, |input| {
+            input.write_all(&[5, 0, 0, 0, 0])
+        }),
+        Some((1, _)) => offline_display_list(events),
+        _ => Err("Wait for the Windows service to finish changing state.".into()),
+    }?;
+    DisplayList::parse(&list)
+}
+
+fn offline_display_list(events: &Events) -> Result<String, String> {
+    let mut command = Command::new(std::env::current_exe().map_err(|error| error.to_string())?);
+    command
+        .creation_flags(0x0800_0000)
+        .arg("list-verified-displays")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = events
+        .spawn_owned(&mut command)
+        .and_then(Child::wait_with_output)
+        .map_err(|error| error.to_string())?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout)
+            .trim_end_matches(['\r', '\n'])
+            .to_owned());
+    }
+    let error = String::from_utf8_lossy(&output.stderr);
+    Err(if error.trim().is_empty() {
+        "Could not verify connected displays.".into()
+    } else {
+        error.trim().into()
+    })
+}
+
+fn select_display(
+    key: &str,
+    standalone: &mut Option<Standalone>,
+    events: &Events,
+) -> Result<(), String> {
+    match service::service_state()? {
+        Some((4, pid)) if pid != 0 => service::select_display(pid, key)?,
+        Some((1, _)) => {
+            let list = DisplayList::parse(&offline_display_list(events)?)?;
+            if !list.verified.iter().any(|display| display.key == key) {
+                return Err("The selected display could not be verified.".into());
+            }
+            let parameters = quoted_argument("select-service-display", OsStr::new(key));
+            elevated_service_change(&parameters)?;
+        }
+        None => {
+            let mut header = [6, 0, 0, 0, 0];
+            header[1..].copy_from_slice(&(key.len() as u32).to_le_bytes());
+            return standalone_request(standalone, events, |input| {
+                input.write_all(&header)?;
+                input.write_all(key.as_bytes())
+            })
+            .map(drop);
+        }
+        _ => return Err("Wait for the Windows service to finish changing state.".into()),
+    }
+    crate::settings::set_preferred_display(false, key).map_err(|error| error.to_string())
 }
 
 struct Standalone {
@@ -371,13 +501,21 @@ fn newer_release(tag: &str, current: &str) -> Option<String> {
     Some(format!("{}.{}.{}", latest[0], latest[1], latest[2]))
 }
 
-pub fn manage_service(install: bool) -> Result<(), String> {
-    let action = OsStr::new(if install {
-        "install-service"
-    } else {
-        "uninstall-service"
-    });
-    match run_elevated(action) {
+pub fn manage_service(change: ServiceChange) -> Result<(), String> {
+    let command = change.command();
+    let mut parameters = std::ffi::OsString::from(command);
+    if change == ServiceChange::Install
+        && let Some(key) =
+            crate::settings::preferred_display(false).map_err(|error| error.to_string())?
+        && usbprint::valid_display_key(&key)
+    {
+        parameters = quoted_argument(command, OsStr::new(&key));
+    }
+    elevated_service_change(&parameters)
+}
+
+fn elevated_service_change(parameters: &OsStr) -> Result<(), String> {
+    match run_elevated(parameters) {
         Ok(0) => Ok(()),
         Ok(_) => {
             Err("The service change did not complete. Check Windows Services for details.".into())
@@ -411,9 +549,13 @@ pub fn create_shortcut(directory: PathBuf) -> Result<PathBuf, String> {
 }
 
 fn shortcut_parameters(directory: &std::path::Path) -> std::ffi::OsString {
+    quoted_argument("create-shortcut", directory.as_os_str())
+}
+
+fn quoted_argument(command: &str, value: &OsStr) -> std::ffi::OsString {
     use std::os::windows::ffi::OsStringExt;
 
-    let folder: Vec<u16> = directory.as_os_str().encode_wide().collect();
+    let folder: Vec<u16> = value.encode_wide().collect();
     // Windows paths cannot contain quotes. Double any trailing backslashes
     // so the command-line parser treats the closing quote as a delimiter.
     let slashes = folder
@@ -421,7 +563,10 @@ fn shortcut_parameters(directory: &std::path::Path) -> std::ffi::OsString {
         .rev()
         .take_while(|&&unit| unit == b'\\' as u16)
         .count();
-    let mut args: Vec<u16> = "create-shortcut \"".encode_utf16().collect();
+    let mut args: Vec<u16> = command
+        .encode_utf16()
+        .chain([b' ' as u16, b'"' as u16])
+        .collect();
     args.extend(folder);
     args.extend(std::iter::repeat_n(b'\\' as u16, slashes));
     args.push(b'"' as u16);

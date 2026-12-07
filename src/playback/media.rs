@@ -408,8 +408,8 @@ fn upload(session: &mut Session, name: &str, data: &[u8]) -> Result<(), String> 
     Ok(())
 }
 
-pub fn resume() -> Result<Option<Session>, String> {
-    let mut session = Session::open()?;
+pub fn resume(preferred: Option<&str>) -> Result<Option<Session>, String> {
+    let mut session = Session::open_selected(preferred)?;
     let config = query(&mut session, 104, 504, &[])?;
     let Ok(names) = selection(&config) else {
         return Ok(None);

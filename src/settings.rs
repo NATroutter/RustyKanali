@@ -119,6 +119,22 @@ pub fn service_playback() -> io::Result<bool> {
     Ok(read_path(&service_directory()?.join("service-playback"))?.as_deref() == Some("on"))
 }
 
+pub fn preferred_display(service: bool) -> io::Result<Option<String>> {
+    if service {
+        crate::windows::service::preferred_display()
+    } else {
+        read("preferred-display")
+    }
+}
+
+pub fn set_preferred_display(service: bool, key: &str) -> io::Result<()> {
+    if service {
+        crate::windows::service::save_preferred_display(key)
+    } else {
+        save("preferred-display", key)
+    }
+}
+
 pub fn set_service_playback(enabled: bool) -> io::Result<()> {
     save_at(
         &service_directory()?,

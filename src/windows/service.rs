@@ -7,12 +7,24 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::{Duration, Instant};
 
+use super::usbprint::{self, Session};
 use crate::playback::media::{self, Layout, Prepared};
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+};
+use windows_sys::Win32::System::Services::{
+    ChangeServiceConfigW, QUERY_SERVICE_CONFIGW, QueryServiceConfigW, SERVICE_AUTO_START,
+    SERVICE_CHANGE_CONFIG, SERVICE_DEMAND_START, SERVICE_NO_CHANGE, SERVICE_QUERY_CONFIG,
+    SERVICE_START, SERVICE_STOP,
+};
 
 const SERVICE: &str = "RustyKanali";
 const PIPE: &str = r"\\.\pipe\RustyKanali.Playback.v1";
 const ACCESS: u32 = 0x0010_0083; // Synchronize, read/write data and read attributes
 const TICK: Duration = Duration::from_millis(25);
+const SERVICE_SETTINGS: &str = r"SYSTEM\CurrentControlSet\Services\RustyKanali\Parameters";
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static STATUS: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 
@@ -196,6 +208,129 @@ impl Drop for ScHandle {
     }
 }
 
+struct RegistryKey(HKEY);
+
+impl Drop for RegistryKey {
+    fn drop(&mut self) {
+        unsafe { RegCloseKey(self.0) };
+    }
+}
+
+fn registry_status(code: u32) -> io::Result<()> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(code as i32))
+    }
+}
+
+fn ensure_service_settings() -> io::Result<()> {
+    let mut descriptor = null_mut();
+    // Interactive users can read the preferred display, and LocalService can update it.
+    let sddl = wide("D:P(A;;KA;;;SY)(A;;KA;;;BA)(A;;KRKW;;;LS)(A;;KR;;;IU)");
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut descriptor,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let security = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    let mut key = null_mut();
+    let result = registry_status(unsafe {
+        RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            wide(SERVICE_SETTINGS).as_ptr(),
+            0,
+            null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            &security,
+            &mut key,
+            null_mut(),
+        )
+    });
+    unsafe { LocalFree(descriptor) };
+    result?;
+    drop(RegistryKey(key));
+    Ok(())
+}
+
+pub fn preferred_display() -> io::Result<Option<String>> {
+    let mut value = [0_u16; usbprint::MAX_DISPLAY_KEY + 1];
+    let mut bytes = size_of_val(&value) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            wide(SERVICE_SETTINGS).as_ptr(),
+            wide("PreferredDisplay").as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            value.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if matches!(status, 2 | 3) {
+        return Ok(None);
+    }
+    registry_status(status)?;
+    let length = value
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(value.len());
+    let key = String::from_utf16(&value[..length]).map_err(io::Error::other)?;
+    if !usbprint::valid_display_key(&key) {
+        return Err(io::Error::other("Invalid service display preference."));
+    }
+    Ok(Some(key))
+}
+
+pub fn save_preferred_display(key: &str) -> io::Result<()> {
+    if !usbprint::valid_display_key(key) {
+        return Err(io::Error::other("Invalid service display preference."));
+    }
+    let mut handle = null_mut();
+    registry_status(unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            wide(SERVICE_SETTINGS).as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut handle,
+        )
+    })?;
+    let handle = RegistryKey(handle);
+    let key = wide(key);
+    registry_status(unsafe {
+        RegSetValueExW(
+            handle.0,
+            wide("PreferredDisplay").as_ptr(),
+            0,
+            REG_SZ,
+            key.as_ptr().cast(),
+            (key.len() * 2) as u32,
+        )
+    })
+}
+
+pub fn set_stopped_preference(key: &str) -> Result<(), String> {
+    match service_state()? {
+        Some((4, pid)) if pid != 0 => select_display(pid, key),
+        Some((1, _)) => ensure_service_settings()
+            .and_then(|()| save_preferred_display(key))
+            .map_err(|error| error.to_string()),
+        _ => Err("The Windows service is unavailable or changing state.".into()),
+    }
+}
+
 // Returning None means the service is not registered, permitting the standalone
 // path. An installed but stopped service is reported explicitly.
 pub fn installed_pid() -> Result<Option<u32>, String> {
@@ -233,12 +368,115 @@ fn last_error() -> String {
     io::Error::last_os_error().to_string()
 }
 
-pub fn manage(install: bool) -> Result<(), String> {
-    if install {
-        install_service()
-    } else {
-        uninstall_service()
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ServiceChange {
+    Install,
+    Uninstall,
+    Start,
+    Stop,
+    Startup(bool),
+}
+
+impl ServiceChange {
+    pub fn command(self) -> &'static str {
+        match self {
+            Self::Install => "install-service",
+            Self::Uninstall => "uninstall-service",
+            Self::Start => "start-service",
+            Self::Stop => "stop-service",
+            Self::Startup(true) => "service-startup-on",
+            Self::Startup(false) => "service-startup-off",
+        }
     }
+
+    pub fn parse(command: &std::ffi::OsStr) -> Option<Self> {
+        [
+            Self::Install,
+            Self::Uninstall,
+            Self::Start,
+            Self::Stop,
+            Self::Startup(true),
+            Self::Startup(false),
+        ]
+        .into_iter()
+        .find(|action| command == action.command())
+    }
+
+    pub fn success(self) -> &'static str {
+        match self {
+            Self::Install => "Windows service installed.",
+            Self::Uninstall => "Windows service uninstalled.",
+            Self::Start => "Windows service started.",
+            Self::Stop => "Windows service stopped.",
+            Self::Startup(true) => "The service will start with Windows.",
+            Self::Startup(false) => "The service is set to manual startup.",
+        }
+    }
+}
+
+pub fn manage(change: ServiceChange, preferred: Option<&str>) -> Result<(), String> {
+    match change {
+        ServiceChange::Install => install_service(preferred),
+        ServiceChange::Uninstall => uninstall_service(),
+        ServiceChange::Start => start_installed_service(preferred),
+        ServiceChange::Stop => stop_service(&open_installed(SERVICE_STOP)?),
+        ServiceChange::Startup(enabled) => set_automatic_startup(enabled),
+    }
+}
+
+fn open_installed(access: u32) -> Result<ScHandle, String> {
+    let manager = ScHandle(unsafe { OpenSCManagerW(null(), null(), 1) });
+    if manager.0.is_null() {
+        return Err(last_error());
+    }
+    let service = unsafe { OpenServiceW(manager.0, wide(SERVICE).as_ptr(), access) };
+    if service.is_null() {
+        return Err(last_error());
+    }
+    Ok(ScHandle(service))
+}
+
+pub fn automatic_startup() -> Result<bool, String> {
+    let service = open_installed(SERVICE_QUERY_CONFIG)?;
+    let mut needed = 0;
+    unsafe { QueryServiceConfigW(service.0, null_mut(), 0, &mut needed) };
+    if needed < size_of::<QUERY_SERVICE_CONFIGW>() as u32 || needed > 8192 {
+        return Err(last_error());
+    }
+    let mut buffer = vec![0_usize; (needed as usize).div_ceil(size_of::<usize>())];
+    let config = buffer.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+    if unsafe { QueryServiceConfigW(service.0, config, needed, &mut needed) } == 0 {
+        return Err(last_error());
+    }
+    Ok(unsafe { (*config).dwStartType } == SERVICE_AUTO_START)
+}
+
+fn set_automatic_startup(enabled: bool) -> Result<(), String> {
+    let service = open_installed(SERVICE_CHANGE_CONFIG)?;
+    let start = if enabled {
+        SERVICE_AUTO_START
+    } else {
+        SERVICE_DEMAND_START
+    };
+    if unsafe {
+        ChangeServiceConfigW(
+            service.0,
+            SERVICE_NO_CHANGE,
+            start,
+            SERVICE_NO_CHANGE,
+            null(),
+            null(),
+            null_mut(),
+            null(),
+            null(),
+            null(),
+            null(),
+        )
+    } == 0
+    {
+        return Err(last_error());
+    }
+    Ok(())
 }
 
 fn installed_executable() -> Result<std::path::PathBuf, String> {
@@ -248,7 +486,7 @@ fn installed_executable() -> Result<std::path::PathBuf, String> {
         .join("RustyKanali.exe"))
 }
 
-fn install_service() -> Result<(), String> {
+fn install_service(preferred: Option<&str>) -> Result<(), String> {
     let manager = ScHandle(unsafe { OpenSCManagerW(null(), null(), 3) });
     if manager.0.is_null() {
         return Err(last_error());
@@ -289,29 +527,42 @@ fn install_service() -> Result<(), String> {
         return Err(last_error());
     }
     let handle = ScHandle(handle);
+    ensure_service_settings().map_err(|error| error.to_string())?;
+    if let Some(key) = preferred {
+        save_preferred_display(key).map_err(|error| error.to_string())?;
+    }
+    let pid = start_service(&handle, true)?;
+    usbprint::PlaybackStop::handoff()?;
+    request(pid, 7, 0, false, &[]).map(drop)
+}
+
+fn start_installed_service(preferred: Option<&str>) -> Result<(), String> {
+    let handle = open_installed(SERVICE_START)?;
+    ensure_service_settings().map_err(|error| error.to_string())?;
+    if let Some(key) = preferred {
+        save_preferred_display(key).map_err(|error| error.to_string())?;
+    }
+    start_service(&handle, false)?;
+    usbprint::PlaybackStop::handoff()
+}
+
+fn start_service(handle: &ScHandle, restore: bool) -> Result<u32, String> {
     let name = wide(SERVICE);
-    let restore = wide("restore");
-    let args = [name.as_ptr(), restore.as_ptr()];
+    let mode = wide(if restore { "restore" } else { "start" });
+    let args = [name.as_ptr(), mode.as_ptr()];
     if unsafe { StartServiceW(handle.0, args.len() as u32, args.as_ptr()) } == 0 {
-        return Err(format!(
-            "Service registered, but it could not start. {}",
-            last_error()
-        ));
+        return Err(format!("The service could not start. {}", last_error()));
     }
     let deadline = Instant::now() + Duration::from_secs(10);
-    let pid = loop {
+    loop {
         match service_state()? {
-            Some((4, pid)) if pid != 0 => break pid,
+            Some((4, pid)) if pid != 0 => return Ok(pid),
             Some((2, _)) if Instant::now() < deadline => std::thread::sleep(TICK),
             _ => {
-                return Err(
-                    "The service was registered but did not reach the running state.".into(),
-                );
+                return Err("The service did not reach the running state.".into());
             }
         }
-    };
-    crate::windows::usbprint::PlaybackStop::handoff()?;
-    request(pid, 7, 0, false, &[]).map(drop)
+    }
 }
 
 fn uninstall_service() -> Result<(), String> {
@@ -328,6 +579,24 @@ fn uninstall_service() -> Result<(), String> {
         };
     }
     let handle = ScHandle(handle);
+    stop_service(&handle)?;
+    if unsafe { DeleteService(handle.0) } == 0 {
+        return Err(last_error());
+    }
+    drop(handle);
+    let destination = installed_executable()?;
+    if let Err(error) = std::fs::remove_file(&destination)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        return Err(format!(
+            "Service removed. Could not remove the copy in Program Files. {error}"
+        ));
+    }
+    let _ = std::fs::remove_dir(destination.parent().unwrap());
+    Ok(())
+}
+
+fn stop_service(handle: &ScHandle) -> Result<(), String> {
     let mut status = ServiceStatus {
         kind: 0,
         state: 0,
@@ -345,26 +614,10 @@ fn uninstall_service() -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(30);
     while service_state()?.is_some_and(|(state, _)| state != 1) {
         if Instant::now() >= deadline {
-            return Err(
-                "The service is still stopping. Try Uninstall again after playback finishes."
-                    .into(),
-            );
+            return Err("The service is still stopping. Try again after playback finishes.".into());
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    if unsafe { DeleteService(handle.0) } == 0 {
-        return Err(last_error());
-    }
-    drop(handle);
-    let destination = installed_executable()?;
-    if let Err(error) = std::fs::remove_file(&destination)
-        && error.kind() != io::ErrorKind::NotFound
-    {
-        return Err(format!(
-            "Service removed. Could not remove the copy in Program Files. {error}"
-        ));
-    }
-    let _ = std::fs::remove_dir(destination.parent().unwrap());
     Ok(())
 }
 
@@ -455,6 +708,39 @@ pub fn display_control(pid: u32, level: Option<u8>) -> Result<String, String> {
     request(pid, command, kind, false, &[])
 }
 
+pub fn display_list(pid: u32) -> Result<String, String> {
+    display_selection_request(pid, 10, &[])
+}
+
+pub fn select_display(pid: u32, key: &str) -> Result<(), String> {
+    display_selection_request(pid, 11, key.as_bytes()).map(drop)
+}
+
+fn display_selection_request(pid: u32, command: u8, data: &[u8]) -> Result<String, String> {
+    request(pid, command, 0, false, data).map_err(|error| {
+        if error == "Unsupported playback service request." {
+            "Display selection requires the current RustyKanali service. Reinstall it from Settings.".into()
+        } else {
+            error
+        }
+    })
+}
+
+pub(crate) fn read_display_key(mut input: impl Read, size: usize) -> Result<String, String> {
+    if !(1..=usbprint::MAX_DISPLAY_KEY).contains(&size) {
+        return Err("Invalid display selection.".into());
+    }
+    let mut bytes = vec![0; size];
+    input
+        .read_exact(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    let key = String::from_utf8(bytes).map_err(|_| "Invalid display selection.")?;
+    if !usbprint::valid_display_key(&key) {
+        return Err("Invalid display selection.".into());
+    }
+    Ok(key)
+}
+
 fn require_identity_check(pid: u32) -> Result<(), String> {
     request(pid, 9, 0, false, &[]).map(drop).map_err(|error| {
         if error == "Unsupported playback service request." {
@@ -521,6 +807,8 @@ pub(crate) type Job = (Action, SyncSender<Result<String, String>>);
 pub(crate) enum Action {
     Apply(Layout<Prepared>, bool),
     Display(Option<u8>),
+    ListDisplays,
+    SelectDisplay(String),
     Restore,
     Stop,
 }
@@ -613,6 +901,11 @@ fn handle_client(pipe: &mut File, send: &SyncSender<Job>) -> Option<Result<Strin
         [5, 0, 0] if size == 0 => Action::Display(None),
         [6, level @ 0..=100, 0] if size == 0 => Action::Display(Some(level)),
         [7, 0, 0] if size == 0 => Action::Restore,
+        [10, 0, 0] if size == 0 => Action::ListDisplays,
+        [11, 0, 0] => match read_display_key(PipeReader { pipe, deadline }, size) {
+            Ok(key) => Action::SelectDisplay(key),
+            Err(error) => return Some(Err(error)),
+        },
         [2, 0, 0] if size == 0 => Action::Stop,
         [1, kind, keep @ 0..=1] if (1..media::MAX_MEDIA_STREAM).contains(&size) => {
             let mut bytes = vec![0; size];
@@ -689,6 +982,8 @@ pub(crate) fn playback(
         true
     };
     let mut session = None;
+    let mut selected =
+        crate::settings::preferred_display(service_mode).map_err(|error| error.to_string());
     let mut next = None;
     let mut reconnecting = false;
     while !stopping() {
@@ -708,7 +1003,9 @@ pub(crate) fn playback(
                         if let Some(session) = session.as_mut() {
                             media::apply_to(session, &layout)
                         } else {
-                            session = Some(media::apply(&layout)?);
+                            let mut display = Session::open_selected(selected_key(&selected)?)?;
+                            media::apply_to(&mut display, &layout)?;
+                            session = Some(display);
                             Ok(())
                         }
                     });
@@ -728,7 +1025,7 @@ pub(crate) fn playback(
                         let display = match session.as_mut() {
                             Some(session) => session,
                             None => {
-                                temporary = crate::windows::usbprint::Session::open()?;
+                                temporary = Session::open_selected(selected_key(&selected)?)?;
                                 &mut temporary
                             }
                         };
@@ -739,6 +1036,42 @@ pub(crate) fn playback(
                     });
                     let _ = reply.send(result);
                 }
+                Action::ListDisplays => {
+                    let preferred = selected_key(&selected).ok().flatten().map(str::to_owned);
+                    if let Some(active) = &session {
+                        let key = active.key.clone();
+                        // Keep the current display's keepalive running during other probes.
+                        std::thread::spawn(move || {
+                            let result = crate::with_usb_deadline(12, || {
+                                usbprint::list_verified(Some(&key), preferred.as_deref())
+                            });
+                            let _ = reply.send(result);
+                        });
+                    } else {
+                        let result = crate::with_usb_deadline(12, || {
+                            usbprint::list_verified(None, preferred.as_deref())
+                        });
+                        let _ = reply.send(result);
+                    }
+                }
+                Action::SelectDisplay(key) => {
+                    let same = session.as_ref().is_some_and(|display| display.key == key);
+                    let result = (|| {
+                        if !same {
+                            crate::with_usb_deadline(12, || Session::open_selected(Some(&key)))?;
+                        }
+                        crate::settings::set_preferred_display(service_mode, &key)
+                            .map_err(|error| error.to_string())?;
+                        selected = Ok(Some(key));
+                        if !same {
+                            session = None;
+                            resume = true;
+                            reconnecting = false;
+                        }
+                        Ok(String::new())
+                    })();
+                    let _ = reply.send(result);
+                }
                 Action::Restore => {
                     resume = true;
                     let result = (|| {
@@ -747,7 +1080,7 @@ pub(crate) fn playback(
                             // Keep the restore pending until a candidate display connects.
                             return Ok(());
                         }
-                        resume = restore_session(&mut session)?;
+                        resume = restore_session(&mut session, selected_key(&selected)?)?;
                         reconnecting = false;
                         if !resume {
                             save_resume(false)?;
@@ -767,10 +1100,10 @@ pub(crate) fn playback(
             && session.is_none()
             && crate::windows::count_display_interfaces().is_ok_and(|count| count > 0)
         {
-            match restore_session(&mut session) {
+            match selected_key(&selected).and_then(|key| restore_session(&mut session, key)) {
                 Ok(restored) => {
                     resume = restored;
-                    if restore_on_install && restored {
+                    if restored {
                         let _ = save_resume(true);
                     }
                     reconnecting = false;
@@ -826,11 +1159,16 @@ pub(crate) fn playback(
     }
 }
 
-fn restore_session(
-    session: &mut Option<crate::windows::usbprint::Session>,
-) -> Result<bool, String> {
+fn selected_key(selected: &Result<Option<String>, String>) -> Result<Option<&str>, String> {
+    selected
+        .as_ref()
+        .map(Option::as_deref)
+        .map_err(Clone::clone)
+}
+
+fn restore_session(session: &mut Option<Session>, selected: Option<&str>) -> Result<bool, String> {
     if session.is_none() {
-        *session = crate::with_usb_deadline(25, media::resume)?;
+        *session = crate::with_usb_deadline(25, || media::resume(selected))?;
     }
     Ok(session.is_some())
 }

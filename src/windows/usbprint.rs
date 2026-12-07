@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 const DISCOVERY_BUDGET: Duration = Duration::from_secs(8);
 const MAX_CANDIDATES: usize = 8;
+pub const MAX_DISPLAY_KEY: usize = 370;
 const FRAME_HEADER: usize = 8;
 const READ_SIZE: usize = 16 * 1024;
 const ERROR_IO_PENDING: i32 = 997;
@@ -276,6 +277,7 @@ pub struct Session {
     buffer: Vec<u8>,
     track: u64,
     pub id: &'static str,
+    pub key: String,
     pub format: Format,
     pub info: DeviceInfo,
     ping: Option<bool>,
@@ -283,13 +285,16 @@ pub struct Session {
 
 impl Session {
     pub fn open() -> Result<Self, String> {
-        let interfaces = super::display_interfaces()?;
-        if interfaces.len() > MAX_CANDIDATES {
-            return Err("Too many matching USB interfaces to verify a single TRYX display.".into());
-        }
-        let timeout = QUERY_TIMEOUT.min(DISCOVERY_BUDGET / (2 * interfaces.len().max(1)) as u32);
-        unique_verified(interfaces.into_iter().map(|(id, _, format, path)| {
-            Self::open_candidate(id, format, &path, timeout).map_err(|error| {
+        let selection =
+            crate::settings::preferred_display(false).map_err(|error| error.to_string())?;
+        Self::open_selected(selection.as_deref())
+    }
+
+    pub fn open_selected(selection: Option<&str>) -> Result<Self, String> {
+        let candidates = display_candidates(selection)?;
+        let timeout = probe_timeout(candidates.len());
+        unique_verified(candidates.into_iter().map(|(id, format, path, key)| {
+            Self::open_candidate(id, format, &path, key, timeout).map_err(|error| {
                 format!(
                     "Could not verify TRYX USB ID 391A:{}: {error}",
                     id.to_ascii_uppercase()
@@ -302,6 +307,7 @@ impl Session {
         id: &'static str,
         format: Format,
         path: &[u16],
+        key: String,
         timeout: Duration,
     ) -> Result<Self, String> {
         // GENERIC_READ | GENERIC_WRITE, exclusive, OPEN_EXISTING, FILE_FLAG_OVERLAPPED.
@@ -338,6 +344,7 @@ impl Session {
             buffer: Vec::new(),
             track,
             id,
+            key,
             format,
             info: DeviceInfo::default(),
             ping: None,
@@ -575,14 +582,79 @@ impl Session {
     }
 }
 
+type DisplayCandidate = (&'static str, Format, Vec<u16>, String);
+
+fn display_candidates(selection: Option<&str>) -> Result<Vec<DisplayCandidate>, String> {
+    let mut candidates: Vec<_> = super::display_interfaces()?
+        .into_iter()
+        .filter_map(|(id, _, format, path)| {
+            let key = String::from_utf16(path.strip_suffix(&[0])?)
+                .ok()?
+                .to_ascii_lowercase();
+            (valid_display_key(&key) && selection.is_none_or(|selected| selected == key))
+                .then_some((id, format, path, key))
+        })
+        .collect();
+    candidates.sort_unstable_by(|a, b| a.3.cmp(&b.3));
+    candidates.dedup_by(|a, b| a.3 == b.3);
+    if candidates.len() > MAX_CANDIDATES {
+        return Err(
+            "Too many matching USB interfaces to verify the connected TRYX displays.".into(),
+        );
+    }
+    if candidates.is_empty() && selection.is_some() {
+        return Err("The selected TRYX display is disconnected.".into());
+    }
+    Ok(candidates)
+}
+
+fn probe_timeout(count: usize) -> Duration {
+    QUERY_TIMEOUT.min(DISCOVERY_BUDGET / (2 * count.max(1)) as u32)
+}
+
+pub fn valid_display_key(key: &str) -> bool {
+    key.len() <= MAX_DISPLAY_KEY
+        && key.starts_with(r"\\?\usb#vid_391a&pid_")
+        && !key.contains(['\0', '\t', '\r', '\n', '"'])
+}
+
+pub struct VerifiedDisplay {
+    pub id: String,
+    pub key: String,
+}
+
+pub fn list_verified(active: Option<&str>, selected: Option<&str>) -> Result<String, String> {
+    let candidates = display_candidates(None)?;
+    let timeout = probe_timeout(candidates.len());
+    let mut list = selected.unwrap_or("").to_owned();
+    list.push('\t');
+    list.push_str(active.unwrap_or(""));
+    for (id, format, path, key) in candidates {
+        let verified = active.is_some_and(|active| active == key)
+            || Session::open_candidate(id, format, &path, key.clone(), timeout).is_ok();
+        if verified {
+            list.push('\t');
+            list.push_str(id);
+            list.push('\t');
+            list.push_str(&key);
+        }
+    }
+    Ok(list)
+}
+
 fn unique_verified<T>(candidates: impl Iterator<Item = Result<T, String>>) -> Result<T, String> {
     let mut verified = None;
     let mut first_error = None;
     for candidate in candidates {
         match candidate {
             Ok(device) if verified.is_none() => verified = Some(device),
-            Ok(_) => return Err("More than one TRYX display was verified. Connect one display at a time for playback control.".into()),
-            Err(error) => { first_error.get_or_insert(error); }
+            Ok(_) => return Err(
+                "More than one TRYX display was verified. Select a playback display in Settings."
+                    .into(),
+            ),
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
         }
     }
     verified.ok_or_else(|| {

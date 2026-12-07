@@ -12,10 +12,10 @@ use crate::playback::{
     render,
 };
 use crate::{settings, windows};
-use windows::service;
+use windows::service::{self, ServiceChange};
 
 use super::process_job::ProcessJob;
-use super::tasks::{self, Choice, Event, Events, Work};
+use super::tasks::{self, Choice, DisplayList, Event, Events, Work};
 use super::toasts::{Level, Toasts};
 use super::{
     cache::{self, Recent},
@@ -64,6 +64,13 @@ impl ServiceState {
             Self::Running | Self::Stopped => Some(false),
             _ => None,
         }
+    }
+
+    fn installed(self) -> bool {
+        matches!(
+            self,
+            Self::Running | Self::Stopped | Self::Starting | Self::Stopping
+        )
     }
 }
 
@@ -118,12 +125,18 @@ pub struct Desktop {
     events: Events,
     inbox: Receiver<Event>,
     devices: Result<Vec<(&'static str, &'static str)>, String>,
+    device_topology: Result<Vec<windows::DetectedDisplay>, String>,
+    display_generation: u64,
+    display_list: DisplayList,
+    list_requested: bool,
+    select_display: Option<String>,
     display_format: Format,
     service: ServiceState,
     standalone_active: bool,
     standalone_retry: bool,
     next_refresh: Instant,
     service_busy: bool,
+    service_autostart: Option<bool>,
     folder: Option<PathBuf>,
     encoder: Option<PathBuf>,
     automatic_encoder: bool,
@@ -193,12 +206,18 @@ impl Desktop {
             events,
             inbox,
             devices: Ok(Vec::new()),
+            device_topology: Ok(Vec::new()),
+            display_generation: 0,
+            display_list: DisplayList::default(),
+            list_requested: false,
+            select_display: None,
             display_format: Format::Panorama,
             service: ServiceState::Unavailable,
             standalone_active: false,
             standalone_retry: true,
             next_refresh: Instant::now(),
             service_busy: false,
+            service_autostart: None,
             folder,
             encoder,
             automatic_encoder: settings::automatic_ffmpeg().unwrap_or(true),
@@ -234,7 +253,7 @@ impl Desktop {
     }
 
     fn refresh(&mut self) {
-        let devices = windows::detected_models();
+        let topology = windows::detected_displays();
         let service = match service::service_state() {
             Ok(None) => ServiceState::Absent,
             Ok(Some((2, _))) => ServiceState::Starting,
@@ -243,14 +262,33 @@ impl Desktop {
             Ok(Some(_)) => ServiceState::Stopped,
             Err(_) => ServiceState::Unavailable,
         };
-        if devices != self.devices || service != self.service {
+        self.service_autostart = service
+            .installed()
+            .then(service::automatic_startup)
+            .and_then(Result::ok);
+        if topology != self.device_topology || service != self.service {
             self.standalone_retry = true;
             self.display_details = None;
             self.display_error = None;
             self.brightness = None;
             self.brightness_confirmed = None;
             self.brightness_write = None;
-            self.devices = devices;
+            self.devices = topology
+                .as_ref()
+                .map(|devices| devices.iter().map(|(id, model, _)| (*id, *model)).collect())
+                .map_err(Clone::clone);
+            self.device_topology = topology;
+            self.display_generation = self.display_generation.wrapping_add(1);
+            self.display_list = DisplayList::default();
+            self.list_requested = self
+                .devices
+                .as_ref()
+                .is_ok_and(|devices| !devices.is_empty())
+                && (self.devices.as_ref().is_ok_and(|devices| devices.len() > 1)
+                    || settings::preferred_display(service.installed())
+                        .ok()
+                        .flatten()
+                        .is_some());
             self.service = service;
             if let Some(format) = self.connected_format() {
                 self.set_display_format(format);
@@ -270,6 +308,15 @@ impl Desktop {
     }
 
     fn connected_format(&self) -> Option<Format> {
+        if let Some(key) = self.display_list.current()
+            && let Some(display) = self
+                .display_list
+                .verified
+                .iter()
+                .find(|display| display.key == key)
+        {
+            return windows::device_format(&display.id);
+        }
         if let Some(display) = &self.display_details {
             return windows::device_format(&display.usb_id);
         }
@@ -292,6 +339,10 @@ impl Desktop {
             return;
         }
         self.display_format = format;
+        self.reset_display_playback();
+    }
+
+    fn reset_display_playback(&mut self) {
         self.split = false;
         self.choices = [None, None, None];
         self.previews = [None, None, None];
@@ -412,6 +463,44 @@ impl Desktop {
                     }
                 }
             }
+            Event::DisplayListDone(generation, result) => {
+                self.work_busy = false;
+                if generation != self.display_generation {
+                    return;
+                }
+                match result {
+                    Ok(list) => {
+                        self.display_list = list;
+                        if let Some(format) = self.connected_format() {
+                            self.set_display_format(format);
+                        }
+                    }
+                    Err(error) => {
+                        self.display_list = DisplayList::default();
+                        self.display_error = Some(error);
+                    }
+                }
+            }
+            Event::DisplaySelected(key, result) => {
+                self.work_busy = false;
+                self.list_requested = true;
+                match result {
+                    Ok(()) => {
+                        self.display_list.selected = Some(key);
+                        self.display_list.active = None;
+                        self.display_details = None;
+                        self.display_error = None;
+                        self.brightness = None;
+                        self.brightness_confirmed = None;
+                        if let Some(format) = self.connected_format() {
+                            self.display_format = format;
+                        }
+                        self.reset_display_playback();
+                        self.read_display = self.can_control_display();
+                    }
+                    Err(error) => self.toasts.push(Level::Error, error),
+                }
+            }
             Event::DownloadProgress(progress) => {
                 self.encoder_job = Some(EncoderJob::Downloading(Some(progress)));
             }
@@ -458,21 +547,17 @@ impl Desktop {
                 self.toasts
                     .result(result, "FFmpeg is ready. libx264 is available.");
             }
-            Event::ServiceDone { install, result } => {
+            Event::ServiceDone { change, result } => {
                 self.service_busy = false;
                 self.refresh();
                 self.read_display |= self.can_control_display();
                 if matches!(&result, Err(error) if error == "Service change canceled.") {
                     self.toasts.push(Level::Warning, "Service change canceled.");
                 } else {
-                    self.toasts.result(
-                        result,
-                        if install {
-                            "Windows service installed."
-                        } else {
-                            "Windows service uninstalled."
-                        },
-                    );
+                    if change == ServiceChange::Stop && result.is_ok() {
+                        self.playback_status = PlaybackStatus::Idle;
+                    }
+                    self.toasts.result(result, change.success());
                 }
             }
         }
@@ -561,7 +646,9 @@ impl Desktop {
         if self.work_busy || self.service_busy {
             return;
         }
-        let work = if let Some(layout) = self.pending.take() {
+        let work = if let Some(key) = self.select_display.take() {
+            Work::SelectDisplay(key)
+        } else if let Some(layout) = self.pending.take() {
             self.playback_status = PlaybackStatus::Working("Preparing media…".into(), None);
             Work::Apply(Box::new(layout))
         } else if let Some((level, deadline)) = self.brightness_write {
@@ -575,6 +662,8 @@ impl Desktop {
             Work::Display(Some(level))
         } else if std::mem::take(&mut self.read_display) {
             Work::Display(None)
+        } else if std::mem::take(&mut self.list_requested) {
+            Work::ListDisplays(self.display_generation)
         } else {
             return;
         };
@@ -701,6 +790,7 @@ impl Desktop {
         section(ui, "General");
         settings_row(ui, "Windows service", |ui| {
             let action = self.service.action();
+            let idle = !self.service_busy && !self.work_busy;
             let title = match (self.service_busy, action) {
                 (true, _) => "Working…",
                 (_, Some(true)) => "Install service",
@@ -708,22 +798,46 @@ impl Desktop {
                 _ => "Manage service",
             };
             if ui
-                .add_enabled(
-                    action.is_some() && !self.service_busy,
-                    egui::Button::new(title),
-                )
+                .add_enabled(action.is_some() && idle, egui::Button::new(title))
                 .clicked()
                 && let Some(install) = action
             {
-                self.service_busy = true;
-                self.events.work(move |events| {
-                    events.send(Event::ServiceDone {
-                        install,
-                        result: tasks::manage_service(install),
-                    });
+                self.change_service(if install {
+                    ServiceChange::Install
+                } else {
+                    ServiceChange::Uninstall
                 });
             }
+            let manual = match self.service {
+                ServiceState::Running | ServiceState::Stopping => {
+                    Some(("Stop service", ServiceChange::Stop))
+                }
+                ServiceState::Stopped | ServiceState::Starting => {
+                    Some(("Start service", ServiceChange::Start))
+                }
+                _ => None,
+            };
+            if let Some((title, change)) = manual
+                && ui
+                    .add_enabled(idle && action.is_some(), egui::Button::new(title))
+                    .clicked()
+            {
+                self.change_service(change);
+            }
         });
+        if self.service.installed() {
+            ui.separator();
+            let label = "Start service with Windows";
+            settings_row(ui, label, |ui| {
+                if let Some(enabled) = self.service_autostart {
+                    if toggle_switch(ui, label, enabled, !self.service_busy && !self.work_busy) {
+                        self.change_service(ServiceChange::Startup(!enabled));
+                    }
+                } else {
+                    ui.label(RichText::new("Unavailable").color(MUTED));
+                }
+            });
+        }
         ui.separator();
         settings_row(ui, "App shortcut", |ui| {
             if ui
@@ -767,16 +881,30 @@ impl Desktop {
         });
     }
 
+    fn change_service(&mut self, change: ServiceChange) {
+        self.service_busy = true;
+        self.events.work(move |events| {
+            events.send(Event::ServiceDone {
+                change,
+                result: tasks::manage_service(change),
+            });
+        });
+    }
+
     fn device_card(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             section(ui, "Display devices");
             if ui.button("Refresh").clicked() {
                 self.refresh();
                 self.read_display = self.can_control_display();
+                self.list_requested = self
+                    .devices
+                    .as_ref()
+                    .is_ok_and(|devices| !devices.is_empty());
             }
         });
-        let devices = match &self.devices {
-            Ok(devices) if !devices.is_empty() => devices,
+        match &self.devices {
+            Ok(devices) if !devices.is_empty() => {}
             Ok(_) => {
                 status_dot(ui, MUTED, "No supported TRYX display connected");
                 return;
@@ -786,6 +914,8 @@ impl Desktop {
                 return;
             }
         };
+        self.display_selector(ui);
+        let Ok(devices) = &self.devices else { return };
         for (index, (id, model)) in devices.iter().enumerate() {
             ui.separator();
             let verified = self.display_details.as_ref().filter(|display| {
@@ -832,6 +962,63 @@ impl Desktop {
         }
         if let Some(error) = &self.display_error {
             ui.label(RichText::new(error).color(AMBER));
+        }
+    }
+
+    fn display_selector(&mut self, ui: &mut egui::Ui) {
+        let list = &self.display_list;
+        let enabled = !self.work_busy && !self.service_busy;
+        let mut selected = None;
+        match list.verified.as_slice() {
+            displays if displays.len() > 1 => {
+                let current = list
+                    .current()
+                    .and_then(|key| displays.iter().position(|display| display.key == key));
+                settings_row(ui, "Playback display", |ui| {
+                    ui.add_enabled_ui(enabled, |ui| {
+                        egui::ComboBox::from_id_salt("playback-display")
+                            .selected_text(current.map_or_else(
+                                || "Choose a display".into(),
+                                |index| display_label(displays, index),
+                            ))
+                            .show_ui(ui, |ui| {
+                                for (index, display) in displays.iter().enumerate() {
+                                    if ui
+                                        .selectable_label(
+                                            current == Some(index),
+                                            display_label(displays, index),
+                                        )
+                                        .clicked()
+                                    {
+                                        selected = Some(display.key.clone());
+                                    }
+                                }
+                            });
+                    });
+                });
+            }
+            [display]
+                if list
+                    .selected
+                    .as_ref()
+                    .is_some_and(|key| key != &display.key) =>
+            {
+                settings_row(ui, "Selected display is disconnected", |ui| {
+                    if ui
+                        .add_enabled(enabled, egui::Button::new("Use connected display"))
+                        .clicked()
+                    {
+                        selected = Some(display.key.clone());
+                    }
+                });
+            }
+            _ => {}
+        }
+        if let Some(key) = selected {
+            self.pending = None;
+            self.brightness_write = None;
+            self.crop = None;
+            self.select_display = Some(key);
         }
     }
     fn ffmpeg_card(&mut self, ui: &mut egui::Ui) {
@@ -976,6 +1163,26 @@ impl Desktop {
             let result = tasks::check_for_update(&events);
             events.send(Event::UpdateChecked { manual, result });
         });
+    }
+}
+
+fn display_label(displays: &[windows::usbprint::VerifiedDisplay], index: usize) -> String {
+    let display = &displays[index];
+    let model = windows::device_model(&display.id).unwrap_or("TRYX display");
+    let id = display.id.to_ascii_uppercase();
+    if displays
+        .iter()
+        .filter(|other| other.id == display.id)
+        .count()
+        > 1
+    {
+        let ordinal = displays[..=index]
+            .iter()
+            .filter(|other| other.id == display.id)
+            .count();
+        format!("{model} · {id} ({ordinal})")
+    } else {
+        format!("{model} · {id}")
     }
 }
 

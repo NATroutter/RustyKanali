@@ -42,6 +42,13 @@ pub fn device_format(id: &str) -> Option<Format> {
         .map(|&(_, _, format)| format)
 }
 
+pub fn device_model(id: &str) -> Option<&'static str> {
+    MODELS
+        .iter()
+        .find(|&&(pid, _, _)| id.eq_ignore_ascii_case(pid))
+        .map(|&(_, name, _)| name)
+}
+
 #[link(name = "cfgmgr32")]
 unsafe extern "system" {
     fn CM_Get_Device_Interface_List_SizeW(
@@ -108,10 +115,22 @@ fn display_interfaces() -> Result<Vec<DisplayInterface>, String> {
 }
 
 pub fn detected_models() -> Result<Vec<(&'static str, &'static str)>, String> {
-    Ok(display_interfaces()?
+    Ok(detected_displays()?
         .into_iter()
-        .map(|(id, model, _, _)| (id, model))
+        .map(|(id, model, _)| (id, model))
         .collect())
+}
+
+pub type DetectedDisplay = (&'static str, &'static str, Vec<u16>);
+
+pub fn detected_displays() -> Result<Vec<DetectedDisplay>, String> {
+    let mut devices: Vec<_> = display_interfaces()?
+        .into_iter()
+        .map(|(id, model, _, path)| (id, model, path))
+        .collect();
+    devices.sort_unstable();
+    devices.dedup();
+    Ok(devices)
 }
 
 fn printer_interfaces() -> Result<Vec<Vec<u16>>, String> {

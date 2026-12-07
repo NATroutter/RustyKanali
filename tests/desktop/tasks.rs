@@ -33,7 +33,7 @@ fn elevated_shortcut_arguments_keep_spaces_unicode_and_a_trailing_separator() {
     let args: Vec<OsString> = unsafe {
         let args = std::slice::from_raw_parts(argv, count as usize)
             .iter()
-            .map(|&arg| OsString::from_wide(windows::core::PCWSTR(arg).as_wide()))
+            .map(|&arg| OsString::from_wide(::windows::core::PCWSTR(arg).as_wide()))
             .collect();
         LocalFree(argv.cast());
         args

@@ -101,6 +101,10 @@ pub fn play_worker() -> ExitCode {
             let action = match (header[0], size) {
                 (3, 0) => Ok(service::Action::Display(None)),
                 (4, level @ 0..=100) => Ok(service::Action::Display(Some(level as u8))),
+                (5, 0) => Ok(service::Action::ListDisplays),
+                (6, size) => {
+                    service::read_display_key(&mut input, size).map(service::Action::SelectDisplay)
+                }
                 (count, _) => Layout::read_wire(&mut input, count, size)
                     .map(|layout| service::Action::Apply(layout, true)),
             };

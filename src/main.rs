@@ -52,9 +52,33 @@ fn main() -> ExitCode {
         #[cfg(windows)]
         [arg] if arg == "service" => report_media(service::dispatch()),
         #[cfg(windows)]
-        [arg] if arg == "install-service" => report_media(service::manage(true)),
+        [arg] if service::ServiceChange::parse(arg).is_some() => report_media(service::manage(
+            service::ServiceChange::parse(arg).unwrap(),
+            None,
+        )),
         #[cfg(windows)]
-        [arg] if arg == "uninstall-service" => report_media(service::manage(false)),
+        [arg, key] if arg == "install-service" || arg == "start-service" => report_media(
+            key.to_str()
+                .filter(|key| usbprint::valid_display_key(key))
+                .ok_or_else(|| "Invalid selected display.".into())
+                .and_then(|key| {
+                    service::manage(service::ServiceChange::parse(arg).unwrap(), Some(key))
+                }),
+        ),
+        #[cfg(windows)]
+        [arg, key] if arg == "select-service-display" => report_media(
+            key.to_str()
+                .filter(|key| usbprint::valid_display_key(key))
+                .ok_or_else(|| "Invalid selected display.".into())
+                .and_then(service::set_stopped_preference),
+        ),
+        #[cfg(windows)]
+        [arg] if arg == "list-verified-displays" => report_media(with_usb_deadline(12, || {
+            let selected = settings::preferred_display(true).map_err(|error| error.to_string())?;
+            let list = usbprint::list_verified(None, selected.as_deref())?;
+            println!("{list}");
+            Ok(())
+        })),
         #[cfg(windows)]
         [arg, folder] if arg == "create-shortcut" => report_media(
             windows::shortcut::create(folder.as_ref())

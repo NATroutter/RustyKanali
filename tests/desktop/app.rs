@@ -270,6 +270,79 @@ fn split_edits_apply_automatically_once_both_sides_are_selected() {
 }
 
 #[test]
+fn settings_show_display_selection_only_for_multiple_verified_displays() {
+    let ctx = egui::Context::default();
+    let mut desktop = Desktop::with_context(&ctx);
+    desktop.devices = Ok(vec![("1021", "PANORAMA SE"), ("2011", "TURRIS 620")]);
+    let render = |desktop: &mut Desktop| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(870.0, 620.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| desktop.settings_page(ui));
+            },
+        )
+    };
+    let has_text = |output: &egui::FullOutput, label| {
+        output.shapes.iter().any(
+            |shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label),
+        )
+    };
+    assert!(!has_text(&render(&mut desktop), "Choose a display"));
+    desktop
+        .display_list
+        .verified
+        .push(windows::usbprint::VerifiedDisplay {
+            id: "1021".into(),
+            key: r"\\?\usb#vid_391a&pid_1021#one".into(),
+        });
+    assert!(!has_text(&render(&mut desktop), "Choose a display"));
+    desktop
+        .display_list
+        .verified
+        .push(windows::usbprint::VerifiedDisplay {
+            id: "2011".into(),
+            key: r"\\?\usb#vid_391a&pid_2011#two".into(),
+        });
+    assert!(has_text(&render(&mut desktop), "Choose a display"));
+    desktop.display_list.selected = Some(desktop.display_list.verified[1].key.clone());
+    assert_eq!(desktop.playback_format(), Format::Turris);
+    assert!(has_text(&render(&mut desktop), "TURRIS 620 · 2011"));
+}
+
+#[test]
+fn service_controls_follow_installation_and_running_state() {
+    let ctx = egui::Context::default();
+    let mut desktop = Desktop::with_context(&ctx);
+    let mut render = |service| {
+        desktop.service = service;
+        desktop.service_autostart = Some(false);
+        ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| desktop.general_card(ui));
+        })
+    };
+    let has_text = |output: &egui::FullOutput, label| {
+        output.shapes.iter().any(
+            |shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label),
+        )
+    };
+    let absent = render(ServiceState::Absent);
+    assert!(has_text(&absent, "Install service"));
+    assert!(!has_text(&absent, "Start service with Windows"));
+    let stopped = render(ServiceState::Stopped);
+    assert!(has_text(&stopped, "Start service"));
+    assert!(has_text(&stopped, "Start service with Windows"));
+    let running = render(ServiceState::Running);
+    assert!(has_text(&running, "Stop service"));
+    assert!(has_text(&running, "Uninstall service"));
+}
+
+#[test]
 fn verified_usb_identity_sets_playback_format_when_candidates_disagree() {
     let ctx = egui::Context::default();
     let mut desktop = Desktop::with_context(&ctx);

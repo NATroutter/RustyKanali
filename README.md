@@ -25,7 +25,9 @@ RustyKanali discovers TRYX devices through the Windows USB printer driver. On de
 
 Candidate devices appear in **Settings → Display devices** and in the `devices` command. The current source supports full-screen media playback and brightness control for the USB IDs below. These profiles apply to firmware that exposes the Windows USB printer interface.
 
-RustyKanali uses the vendor and product IDs to find candidates. Before starting a playback session, the app or Windows service checks the firmware's reported TRYX product over that USB connection. If the device information query goes unanswered, the system configuration must report both the expected product and screen size. Candidates that give an unrelated reply or time out are skipped. A new session requires exactly one verified display. The firmware identity check protects against accidental USB ID collisions. A device deliberately impersonating both the USB identity and the TRYX protocol can still pass it.
+RustyKanali uses the vendor and product IDs to find candidates. Before starting a playback session, the app or Windows service checks the firmware's reported TRYX product over that USB connection. If the device information query goes unanswered, the system configuration must report both the expected product and screen size. Candidates that give an unrelated reply or time out are skipped. The firmware identity check protects against accidental USB ID collisions. A device deliberately impersonating both the USB identity and the TRYX protocol can still pass it.
+
+When multiple displays verify, **Settings → Display devices → Playback display** lets you select which one receives playback and brightness commands. The app remembers the selection, and an installed service shares its selection across Windows sessions. If the selected display is disconnected and one other verified display is connected, use **Use connected display** to switch to it.
 
 | TRYX model | USB ID | Media resolution | Split screen |
 | --- | --- | --- | --- |
@@ -62,7 +64,7 @@ Use **Settings → General → Create shortcut…** to put a Windows shortcut in
 
 Standalone playback stops when the app closes and resumes the saved RustyKanali selection when it opens again. If the USB playback session drops, the top bar shows when the app is reconnecting. To keep the display playing after closing the app, install the optional Windows service from **Settings → General**. Installation hands off the saved display selection to the service.
 
-Installation requires administrator approval. The service runs under LocalService and starts with Windows, including before sign-in. It checks the stored layout and media catalog before resuming the last selection. Use **Uninstall service** in Settings to remove it. To update an existing service, uninstall it and install it again from the current app.
+The service runs under LocalService and checks the selected display's layout and media catalog before resuming playback. In **Settings → General**, use **Start service** and **Stop service** to control it manually. **Start service with Windows** is on by default and starts it before sign-in. Turn it off to use manual startup. Windows asks for administrator approval for service changes, including changing the selected display while the service is stopped. To update an existing service, uninstall it and install it again from the current app.
 
 ## Command line
 
