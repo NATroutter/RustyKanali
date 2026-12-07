@@ -35,7 +35,9 @@ Recognized devices appear in **Settings → Display devices** and in the `device
 | HOLO 360 | `391A:1051` | 640 × 480 | — |
 | TURRIS 620 | `391A:2011` | 1280 × 720 | — |
 
-RustyKanali has been tested on a physical PANORAMA SE (`391A:1021`). The other profiles are based on the published USB protocol and device profiles and still need on-device verification with the Windows build. The `v0.1.0` release executable provides playback and brightness control on `391A:1021`. [TRYX device profile reference](https://github.com/DXVSI/Tryx-Linux-GUI/blob/production/src/printerproductprofile.cpp).
+**Only the PANORAMA SE (`391A:1021`) has been tested on physical hardware with RustyKanali.** Hardware for the other models and USB variants was unavailable for testing. Their support is based on the published USB protocol and device profiles. [TRYX device profile reference](https://github.com/DXVSI/Tryx-Linux-GUI/blob/production/src/printerproductprofile.cpp).
+
+The `v0.1.0` release executable provides playback and brightness control on `391A:1021`.
 
 ## Getting started
 
@@ -113,7 +115,7 @@ The Windows workflow builds and tests `main` and pull requests. A version tag bu
 For a connection or playback problem, include the app version from **About**, the model and USB ID from **Settings → Display devices**, the firmware version if shown, and the error text. [Open a GitHub issue](https://github.com/NATroutter/RustyKanali/issues/new).
 
 <details>
-<summary>Hardware verification</summary>
+<summary>PANORAMA SE (391A:1021) hardware verification</summary>
 
 On 6 December 2026, the Windows `usbprint.sys` driver discovered a PASE device with firmware `v2.0.6.20260713` and device app `v2.0.4.20260804`. A generated color-bar image was uploaded, matched in FileList at 153,844 bytes, and verified through configuration readback. The color bars remained visible during a 120-second Ping run and the display later went black after the process stopped.
 
