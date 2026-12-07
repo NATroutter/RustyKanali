@@ -36,7 +36,7 @@ Processing progress appears at the bottom of the **Display** card. Playback stat
 
 ## Playback in the background
 
-Standalone playback stops when the app closes. To keep the display playing, install the optional Windows service from **Settings → Windows service**, then apply media while the service is running.
+Standalone playback stops when the app closes and resumes the saved RustyKanali selection when it opens again. If the USB playback session drops, the top bar shows when the app is reconnecting. To keep the display playing after closing the app, install the optional Windows service from **Settings → Windows service**, then apply media while the service is running.
 
 Installation requires administrator approval. The service runs under LocalService and starts with Windows, including before sign-in. It checks the stored layout and media catalog before resuming the last selection. Use **Uninstall service** in Settings to remove it. If you have an older RustyKanali service installed, reinstall it from the current app to enable split playback and brightness.
 

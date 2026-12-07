@@ -507,7 +507,7 @@ pub(crate) enum Action {
 fn serve() -> io::Result<()> {
     let mut pipe = server(PIPE)?;
     let (send, receive) = mpsc::sync_channel(1);
-    let worker = std::thread::spawn(move || playback(receive, true, false, stopping));
+    let worker = std::thread::spawn(move || playback(receive, true, stopping));
     report(4, 0, 0);
     let result = (|| {
         while !stopping() {
@@ -648,12 +648,7 @@ fn reply(pipe: &mut File, result: Result<String, String>) {
     let _ = pipe.write_all(&response);
 }
 
-pub(crate) fn playback(
-    receive: Receiver<Job>,
-    service_mode: bool,
-    resume_standalone: bool,
-    stopping: impl Fn() -> bool,
-) {
+pub(crate) fn playback(receive: Receiver<Job>, service_mode: bool, stopping: impl Fn() -> bool) {
     let save_resume = |enabled| {
         if service_mode {
             crate::settings::set_service_playback(enabled).map_err(|error| error.to_string())
@@ -664,10 +659,11 @@ pub(crate) fn playback(
     let mut resume = if service_mode {
         crate::settings::service_playback().unwrap_or(false)
     } else {
-        resume_standalone
+        true
     };
     let mut session = None;
     let mut next = None;
+    let mut reconnecting = false;
     while !stopping() {
         let job = match next.take() {
             Some(job) => Some(job),
@@ -677,6 +673,7 @@ pub(crate) fn playback(
                 Err(mpsc::TryRecvError::Disconnected) => break,
             },
         };
+        let did_work = job.is_some();
         if let Some((action, reply)) = job {
             match action {
                 Action::Apply(layout, keep) => {
@@ -690,6 +687,7 @@ pub(crate) fn playback(
                     });
                     let result = result.and_then(|()| {
                         resume = keep;
+                        reconnecting = false;
                         if !keep {
                             session = None;
                         }
@@ -716,6 +714,7 @@ pub(crate) fn playback(
                 }
                 Action::Stop => {
                     resume = false;
+                    reconnecting = false;
                     session = None;
                     let _ = reply.send(save_resume(false).map(|()| String::new()));
                 }
@@ -724,7 +723,22 @@ pub(crate) fn playback(
             && session.is_none()
             && crate::windows::count_panorama_se_interfaces().is_ok_and(|count| count == 1)
         {
-            session = crate::with_usb_deadline(13, media::resume).ok();
+            match crate::with_usb_deadline(13, media::resume) {
+                Ok(restored) => {
+                    resume = restored.is_some();
+                    session = restored;
+                    reconnecting = false;
+                    crate::desktop::notice(format_args!(
+                        "desktop-link {}",
+                        if resume { "ready" } else { "idle" }
+                    ));
+                }
+                Err(error) if !reconnecting => {
+                    reconnecting = true;
+                    report_reconnect(&error);
+                }
+                Err(_) => {}
+            }
         }
 
         if let Some(playing) = session.as_mut() {
@@ -745,12 +759,17 @@ pub(crate) fn playback(
                     },
                 )
             });
-            if result.is_err() {
+            if let Err(error) = result {
+                reconnecting = true;
+                report_reconnect(&error);
                 session = None;
             }
         }
 
         if next.is_none() && !stopping() {
+            if did_work && resume && session.is_none() {
+                continue;
+            }
             let delay = Duration::from_secs(if resume { 2 } else { 1 });
             match receive.recv_timeout(delay) {
                 Ok(job) => next = Some(job),
@@ -759,6 +778,13 @@ pub(crate) fn playback(
             }
         }
     }
+}
+
+fn report_reconnect(error: &str) {
+    crate::desktop::notice(format_args!(
+        "desktop-link retry {}",
+        error.replace(['\n', '\r'], " ")
+    ));
 }
 #[cfg(test)]
 #[path = "../../tests/unit/service.rs"]

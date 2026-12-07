@@ -76,6 +76,7 @@ enum PlaybackStatus {
     Idle,
     Working(String, Option<f32>),
     Playing,
+    Recovering(String),
     Failed(String),
 }
 
@@ -125,6 +126,7 @@ pub struct Desktop {
     devices: Result<Vec<(&'static str, &'static str)>, String>,
     service: ServiceState,
     standalone_active: bool,
+    standalone_retry: bool,
     next_refresh: Instant,
     service_busy: bool,
     folder: Option<PathBuf>,
@@ -192,6 +194,7 @@ impl Desktop {
             devices: Ok(Vec::new()),
             service: ServiceState::Unavailable,
             standalone_active: false,
+            standalone_retry: true,
             next_refresh: Instant::now(),
             service_busy: false,
             folder,
@@ -233,6 +236,7 @@ impl Desktop {
             Err(_) => ServiceState::Unavailable,
         };
         if devices != self.devices || service != self.service {
+            self.standalone_retry = true;
             self.display_details = None;
             self.display_error = None;
             self.brightness = None;
@@ -284,6 +288,7 @@ impl Desktop {
                 match result {
                     Ok(applied) => {
                         self.playback_status = PlaybackStatus::Playing;
+                        self.standalone_retry = true;
                         if let Some(error) = applied.cache_error {
                             self.toasts.push(Level::Warning, error);
                         }
@@ -302,6 +307,40 @@ impl Desktop {
                         self.playback_status = PlaybackStatus::Failed(error.clone());
                         self.toasts.push(Level::Error, error);
                     }
+                }
+            }
+            Event::StandaloneLink(link) => {
+                if self.service == ServiceState::Absent
+                    && !matches!(
+                        self.playback_status,
+                        PlaybackStatus::Working(..) | PlaybackStatus::Failed(_)
+                    )
+                {
+                    self.playback_status = match link {
+                        Ok(true) => PlaybackStatus::Playing,
+                        Ok(false) => PlaybackStatus::Idle,
+                        Err(error) => PlaybackStatus::Recovering(error),
+                    };
+                }
+            }
+            Event::StandaloneExited(unexpected) => {
+                if self.service == ServiceState::Absent
+                    && matches!(
+                        self.playback_status,
+                        PlaybackStatus::Playing | PlaybackStatus::Recovering(_)
+                    )
+                {
+                    let error = "The standalone playback worker exited unexpectedly.";
+                    self.playback_status = if !unexpected {
+                        PlaybackStatus::Idle
+                    } else if self.can_control_display()
+                        && std::mem::take(&mut self.standalone_retry)
+                    {
+                        self.read_display = true;
+                        PlaybackStatus::Recovering(error.into())
+                    } else {
+                        PlaybackStatus::Failed(error.into())
+                    };
                 }
             }
             Event::DisplayDone(level, result) => {
@@ -391,7 +430,9 @@ impl Desktop {
                         self.store_choice(Slot::Full, Choice::Cached(full.clone()));
                     }
                     self.active = Some(Layout::Full(full));
-                    self.playback_status = PlaybackStatus::Playing;
+                    if self.service == ServiceState::Running {
+                        self.playback_status = PlaybackStatus::Playing;
+                    }
                 }
                 (Some(left), Some(right))
                     if left.target == Target::Half && right.target == Target::Half =>
@@ -411,7 +452,9 @@ impl Desktop {
                     }
                     self.active = Some(Layout::Split(left, right));
                     self.split |= untouched;
-                    self.playback_status = PlaybackStatus::Playing;
+                    if self.service == ServiceState::Running {
+                        self.playback_status = PlaybackStatus::Playing;
+                    }
                 }
                 _ => {}
             }

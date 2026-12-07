@@ -262,18 +262,29 @@ fn upload(session: &mut Session, name: &str, data: &[u8]) -> Result<(), String> 
     Ok(())
 }
 
-pub fn resume() -> Result<Session, String> {
+pub fn resume() -> Result<Option<Session>, String> {
     let mut session = Session::open()?;
     let config = query(&mut session, 104, 504, &[])?;
-    let names = selection(&config)?;
+    let Ok(names) = selection(&config) else {
+        return Ok(None);
+    };
+    if !names.items().all(|name| name.starts_with("RustyKanali-")) {
+        return Ok(None);
+    }
     let catalog = query(&mut session, 103, 503, &[])?;
-    for name in names.items() {
-        if !name.starts_with("RustyKanali-") || !catalog_has(&catalog, name, None)? {
-            return Err("The selected RustyKanali media is missing from FileList.".into());
-        }
+    let entries = crate::playback::protocol::catalog(&catalog)?;
+    if !names.items().all(|name| {
+        entries.iter().any(|entry| {
+            !entry.preset
+                && !entry.read_only
+                && entry.size > 0
+                && entry.path.rsplit('/').next() == Some(name.as_str())
+        })
+    }) {
+        return Ok(None);
     }
     activate(&mut session, &names)?;
-    Ok(session)
+    Ok(Some(session))
 }
 fn activate(session: &mut Session, names: &Layout<String>) -> Result<(), String> {
     let activation = session.next_track();

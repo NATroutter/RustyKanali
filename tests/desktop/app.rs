@@ -165,6 +165,60 @@ fn split_edits_apply_automatically_once_both_sides_are_selected() {
 }
 
 #[test]
+fn incomplete_layouts_leave_the_active_media_playing() {
+    let ctx = egui::Context::default();
+    let mut desktop = Desktop::with_context(&ctx);
+    let item = |id, target| Recent {
+        id,
+        name: format!("Media {id}"),
+        target,
+        thumbnail: std::sync::Arc::from([]),
+    };
+    desktop.active = Some(Layout::Full(item(1, Target::Full)));
+    desktop.playback_status = PlaybackStatus::Playing;
+    desktop.split = true;
+    desktop.queue_layout(true);
+    assert!(desktop.pending.is_none());
+    desktop.select(Slot::Left, Choice::Cached(item(2, Target::Half)));
+    assert!(desktop.pending.is_none());
+    assert!(matches!(desktop.active, Some(Layout::Full(item)) if item.id == 1));
+    assert!(matches!(desktop.playback_status, PlaybackStatus::Playing));
+
+    desktop.active = Some(Layout::Split(item(2, Target::Half), item(3, Target::Half)));
+    desktop.split = false;
+    desktop.queue_layout(false);
+    assert!(desktop.pending.is_none());
+    assert!(
+        matches!(desktop.active, Some(Layout::Split(left, right)) if left.id == 2 && right.id == 3)
+    );
+    assert!(matches!(desktop.playback_status, PlaybackStatus::Playing));
+}
+
+#[test]
+fn standalone_lost_keepalive_is_reported_and_worker_failure_is_retried_once() {
+    let ctx = egui::Context::default();
+    let mut desktop = Desktop::with_context(&ctx);
+    desktop.service = ServiceState::Absent;
+    desktop.devices = Ok(vec![("1021", "PANORAMA SE")]);
+    desktop.event(Event::StandaloneLink(Ok(true)));
+    assert!(matches!(desktop.playback_status, PlaybackStatus::Playing));
+    desktop.event(Event::StandaloneLink(Err("USB ping failed".into())));
+    assert!(
+        matches!(desktop.playback_status, PlaybackStatus::Recovering(ref error) if error == "USB ping failed")
+    );
+
+    desktop.event(Event::StandaloneExited(true));
+    assert!(desktop.read_display);
+    assert!(!desktop.standalone_retry);
+    desktop.read_display = false;
+    desktop.event(Event::StandaloneLink(Ok(true)));
+    assert!(matches!(desktop.playback_status, PlaybackStatus::Playing));
+    desktop.event(Event::StandaloneExited(true));
+    assert!(!desktop.read_display);
+    assert!(matches!(desktop.playback_status, PlaybackStatus::Failed(_)));
+}
+
+#[test]
 fn carousel_arrows_share_a_centerline_and_brightness_fills_available_width() {
     fn render(width: f32, click_controls: bool) -> f32 {
         let ctx = egui::Context::default();

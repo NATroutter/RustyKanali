@@ -6,8 +6,9 @@ use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::ptr;
-use std::sync::Weak;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use eframe::egui;
@@ -31,6 +32,8 @@ pub enum Event {
     PreviewDone(u64, PathBuf, Result<Preview, String>),
     PlaybackProgress(String, Option<f32>),
     PlaybackDone(Result<Applied, String>),
+    StandaloneLink(Result<bool, String>),
+    StandaloneExited(bool),
     DisplayDone(Option<u8>, Result<String, String>),
     DownloadProgress(DownloadProgress),
     DownloadDone(Result<(), String>),
@@ -227,6 +230,7 @@ fn display_control(
 struct Standalone {
     input: ChildStdin,
     replies: Receiver<Result<String, String>>,
+    running: Arc<AtomicBool>,
 }
 
 impl Standalone {
@@ -242,6 +246,9 @@ impl Standalone {
         let input = child.stdin.take().expect("piped playback stdin");
         let output = child.stdout.take().expect("piped playback stdout");
         let (send, replies) = mpsc::channel();
+        let running = Arc::new(AtomicBool::new(true));
+        let alive = running.clone();
+        let events = events.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(output).lines().map_while(Result::ok) {
                 if let Some(reply) = line.strip_prefix("desktop-result ") {
@@ -252,11 +259,27 @@ impl Standalone {
                     if send.send(result).is_err() {
                         break;
                     }
+                } else if let Some(state) = line.strip_prefix("desktop-link ")
+                    && let Some(link) = match state {
+                        "ready" => Some(Ok(true)),
+                        "idle" => Some(Ok(false)),
+                        _ => state
+                            .strip_prefix("retry ")
+                            .map(|error| Err(error.to_owned())),
+                    }
+                {
+                    events.send(Event::StandaloneLink(link));
                 }
             }
-            let _ = child.wait();
+            let unexpected = !child.wait().is_ok_and(|status| status.success());
+            alive.store(false, Ordering::Release);
+            events.send(Event::StandaloneExited(unexpected));
         });
-        Ok(Self { input, replies })
+        Ok(Self {
+            input,
+            replies,
+            running,
+        })
     }
 }
 
@@ -265,7 +288,10 @@ fn standalone_request(
     events: &Events,
     send: impl FnOnce(&mut ChildStdin) -> io::Result<()>,
 ) -> Result<String, String> {
-    if worker.is_none() {
+    if worker
+        .as_ref()
+        .is_none_or(|connection| !connection.running.load(Ordering::Acquire))
+    {
         *worker = Some(Standalone::start(events).map_err(|error| error.to_string())?);
     }
     let connection = worker.as_mut().expect("started worker");

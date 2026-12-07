@@ -99,12 +99,12 @@ impl PlaybackStop {
         Ok(Some(Self(event)))
     }
 
-    pub fn take_over() -> Result<(Self, bool), String> {
+    pub fn take_over() -> Result<Self, String> {
         if let Some(event) = Self::try_create()? {
-            return Ok((event, false));
+            return Ok(event);
         }
         Self::handoff()?;
-        Self::create().map(|event| (event, true))
+        Self::create()
     }
 
     pub fn handoff() -> Result<(), String> {

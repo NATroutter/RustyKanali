@@ -204,6 +204,7 @@ impl Desktop {
                 ),
             ),
             PlaybackStatus::Working(_, _) => (ACCENT, "Processing media".into()),
+            PlaybackStatus::Recovering(_) => (AMBER, "Reconnecting display".into()),
             PlaybackStatus::Failed(_) => (AMBER, "Playback failed".into()),
         };
         let status = Rect::from_min_max(bar.min, pos2(service.left() - 30.0, bar.bottom()));
@@ -214,7 +215,9 @@ impl Desktop {
         painter.circle_filled(pos2(status.left() + 4.0, bar.center().y), 3.5, color);
         paint_label(ui, line, &message, 13.0);
         let mut tooltip = match &self.playback_status {
-            PlaybackStatus::Failed(detail) | PlaybackStatus::Working(detail, _) => detail.clone(),
+            PlaybackStatus::Failed(detail)
+            | PlaybackStatus::Recovering(detail)
+            | PlaybackStatus::Working(detail, _) => detail.clone(),
             _ => message,
         };
         if self.work_busy && self.pending.is_some() {

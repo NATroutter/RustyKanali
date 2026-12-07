@@ -85,7 +85,7 @@ pub fn notice(message: std::fmt::Arguments<'_>) {
 }
 
 pub fn play_worker() -> ExitCode {
-    let (stop, resume) = match PlaybackStop::take_over() {
+    let stop = match PlaybackStop::take_over() {
         Ok(stop) => stop,
         Err(error) => {
             worker_reply(Err(error));
@@ -120,7 +120,7 @@ pub fn play_worker() -> ExitCode {
             }
         }
     });
-    service::playback(receive, false, resume, || stop.requested());
+    service::playback(receive, false, || stop.requested());
     ExitCode::SUCCESS
 }
 
