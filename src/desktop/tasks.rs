@@ -36,6 +36,7 @@ pub enum Event {
     PreviewDone(u64, PathBuf, Result<Preview, String>),
     PlaybackProgress(String, Option<f32>),
     PlaybackDone(Result<Applied, String>),
+    PlaybackDeferred(Box<Layout<Choice>>, String),
     StandaloneLink(Result<bool, String>),
     StandaloneExited(bool),
     DisplayDone(Option<u8>, Result<String, String>),
@@ -161,9 +162,19 @@ pub fn playback_worker(events: &Events) -> Sender<Work> {
         while let Ok(work) = receive.recv() {
             match work {
                 Work::Apply(layout) => {
-                    let result = prepare_and_apply(*layout, &mut standalone, &events);
+                    let result = prepare_and_apply(&layout, &mut standalone, &events);
                     cache::trim();
-                    events.send(Event::PlaybackDone(result));
+                    events.send(match result {
+                        Err(error)
+                            if matches!(
+                                error.as_str(),
+                                windows::NO_DISPLAY | windows::DESCRIPTOR_FAILURE
+                            ) =>
+                        {
+                            Event::PlaybackDeferred(layout, error)
+                        }
+                        result => Event::PlaybackDone(result),
+                    });
                 }
                 Work::Display(level) => {
                     let result = display_control(level, &mut standalone, &events);
@@ -186,7 +197,7 @@ pub fn playback_worker(events: &Events) -> Sender<Work> {
 }
 
 fn prepare_and_apply(
-    layout: Layout<Choice>,
+    layout: &Layout<Choice>,
     standalone: &mut Option<Standalone>,
     events: &Events,
 ) -> Result<Applied, String> {

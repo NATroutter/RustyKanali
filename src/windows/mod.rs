@@ -3,6 +3,7 @@ pub mod shortcut;
 mod usb_diagnostics;
 pub mod usbprint;
 pub use usb_diagnostics::DESCRIPTOR_FAILURE;
+pub const NO_DISPLAY: &str = "No recognized TRYX display connected.";
 
 use crate::playback::media::Format;
 use std::ptr;
@@ -75,9 +76,7 @@ pub fn count_display_interfaces() -> Result<usize, String> {
 pub fn connected_format() -> Result<Format, String> {
     let interfaces = display_interfaces()?;
     let mut formats = interfaces.into_iter().map(|(_, _, format, _)| format);
-    let first = formats
-        .next()
-        .ok_or("No recognized TRYX display connected.")?;
+    let first = formats.next().ok_or(NO_DISPLAY)?;
     if formats.any(|format| format != first) {
         return Err("Multiple display profiles detected. Connect one display or use Playback to verify the connected device.".into());
     }

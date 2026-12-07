@@ -471,6 +471,36 @@ fn incomplete_layouts_leave_the_active_media_playing() {
 }
 
 #[test]
+fn media_waits_for_the_display_and_applies_only_the_latest_selection() {
+    let ctx = egui::Context::default();
+    let mut desktop = Desktop::with_context(&ctx);
+    desktop.service = ServiceState::Running;
+    desktop.devices = Err(windows::DESCRIPTOR_FAILURE.into());
+    let (worker, requests) = mpsc::channel();
+    desktop.worker = worker;
+
+    for id in [1, 2] {
+        desktop.play_recent(Layout::Full(Recent {
+            id,
+            name: format!("Media {id}"),
+            target: Target::FULL,
+            thumbnail: std::sync::Arc::from([]),
+        }));
+        desktop.dispatch();
+        assert!(requests.try_recv().is_err());
+        assert!(!desktop.work_busy);
+    }
+
+    desktop.devices = Ok(vec![("1021", "PANORAMA SE")]);
+    desktop.dispatch();
+    let Ok(Work::Apply(layout)) = requests.try_recv() else {
+        panic!("the queued selection should apply when the display returns");
+    };
+    assert!(matches!(*layout, Layout::Full(choice) if choice.recent().id == 2));
+    assert!(desktop.pending.is_none());
+}
+
+#[test]
 fn display_status_retries_after_a_usb_timeout() {
     let ctx = egui::Context::default();
     let mut desktop = Desktop::with_context(&ctx);

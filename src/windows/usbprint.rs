@@ -678,9 +678,7 @@ fn unique_verified<T>(candidates: impl Iterator<Item = Result<T, String>>) -> Re
             }
         }
     }
-    verified.ok_or_else(|| {
-        first_error.unwrap_or_else(|| "No recognized TRYX display connected.".into())
-    })
+    verified.ok_or_else(|| first_error.unwrap_or_else(|| super::NO_DISPLAY.into()))
 }
 
 fn verify_device_reply(id: &str, track: u64, payload: &[u8]) -> Result<Option<DeviceInfo>, String> {

@@ -231,9 +231,11 @@ impl Desktop {
             .as_ref()
             .err()
             .filter(|error| error.as_str() == windows::DESCRIPTOR_FAILURE);
+        let waiting = self.pending.is_some() && !self.can_control_display();
         let (color, message) = match &self.playback_status {
             PlaybackStatus::Working(_, _) => (ACCENT, "Processing media".into()),
             _ if usb_error.is_some() => (AMBER, "Display USB error".into()),
+            _ if waiting => (AMBER, "Media queued".into()),
             PlaybackStatus::Idle => (MUTED, "Playback idle".into()),
             PlaybackStatus::Playing if !self.can_control_display() => {
                 (AMBER, "Display unavailable".into())
@@ -263,7 +265,9 @@ impl Desktop {
             }
             _ => message,
         };
-        if self.work_busy && self.pending.is_some() {
+        if waiting {
+            tooltip.push_str("\nThe selected media will apply when the display is available.");
+        } else if self.work_busy && self.pending.is_some() {
             tooltip.push_str("\nNext selection queued");
         }
         ui.interact(status, ui.id().with("playback-status"), Sense::hover())

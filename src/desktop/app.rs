@@ -411,6 +411,17 @@ impl Desktop {
                     }
                 }
             }
+            Event::PlaybackDeferred(layout, error) => {
+                self.work_busy = false;
+                self.refresh();
+                if layout
+                    .items()
+                    .all(|item| item.recent().target.format == self.playback_format())
+                {
+                    self.pending.get_or_insert(*layout);
+                    self.playback_status = PlaybackStatus::Recovering(error);
+                }
+            }
             Event::StandaloneLink(link) => {
                 if self.service == ServiceState::Absent
                     && !matches!(
@@ -675,7 +686,9 @@ impl Desktop {
         }
         let work = if let Some(key) = self.select_display.take() {
             Work::SelectDisplay(key)
-        } else if let Some(layout) = self.pending.take() {
+        } else if self.can_control_display()
+            && let Some(layout) = self.pending.take()
+        {
             self.playback_status = PlaybackStatus::Working("Preparing media…".into(), None);
             Work::Apply(Box::new(layout))
         } else if let Some((level, deadline)) = self.brightness_write {
