@@ -2,6 +2,10 @@ use std::process::ExitCode;
 
 #[cfg(windows)]
 mod desktop;
+#[cfg(windows)]
+mod error;
+#[cfg(windows)]
+mod logging;
 #[cfg(any(windows, test))]
 mod playback;
 #[cfg(windows)]
@@ -9,123 +13,12 @@ mod settings;
 #[cfg(windows)]
 mod windows;
 
-#[cfg(windows)]
-use playback::media;
-#[cfg(windows)]
-use windows::{service, usbprint};
-
 const HELP: &str = "RustyKanali\n\nUsage: RustyKanali [probe|devices|inspect|show-image|show|gui|stop]\n\n  probe     Discover connected TRYX display USB interfaces\n  devices   List connected TRYX printer-class displays\n  inspect   Read DeviceInfo and FileList from one connected cooler\n  show-image PATH [SECONDS [PAUSE_SECONDS] | --keepalive]   Upload and Apply a still image\n  show PATH [SECONDS|--keepalive]         Upload and Apply an image, GIF or video\n  gui                                    Open the playback window\n  stop                                   End background playback";
 
+#[cfg(not(windows))]
 fn main() -> ExitCode {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
-        #[cfg(windows)]
-        [] => desktop::run(),
-        #[cfg(not(windows))]
-        [] => report_probe(),
-        [arg] if arg == "probe" => report_probe(),
-        [arg] if arg == "inspect" => report_inspect(),
-        #[cfg(windows)]
-        [arg] if arg == "gui" => desktop::run(),
-        #[cfg(windows)]
-        [arg] if arg == "desktop-playback" => desktop::play_worker(),
-        #[cfg(windows)]
-        [arg] if arg == "devices" => report_media(windows::detected_models().map(|models| {
-            if models.is_empty() {
-                println!("No known TRYX printer interfaces detected.");
-            }
-            for (id, model) in models {
-                if let Some(format) = windows::device_format(id) {
-                    let (width, height) = format.dimensions();
-                    let split = if format.supports_split() {
-                        ", split screen"
-                    } else {
-                        ""
-                    };
-                    println!(
-                        "{model} (391A:{}), {width} x {height}, playback and brightness{split}",
-                        id.to_ascii_uppercase()
-                    );
-                }
-            }
-        })),
-        #[cfg(windows)]
-        [arg] if arg == "service" => report_media(service::dispatch()),
-        #[cfg(windows)]
-        [arg] if arg == "upgrade-service" => report_media(service::update::apply()),
-        #[cfg(windows)]
-        [arg] if service::ServiceChange::parse(arg).is_some() => report_media(service::manage(
-            service::ServiceChange::parse(arg).unwrap(),
-            None,
-        )),
-        #[cfg(windows)]
-        [arg, key] if arg == "install-service" || arg == "start-service" => report_media(
-            key.to_str()
-                .filter(|key| usbprint::valid_display_key(key))
-                .ok_or_else(|| "Invalid selected display.".into())
-                .and_then(|key| {
-                    service::manage(service::ServiceChange::parse(arg).unwrap(), Some(key))
-                }),
-        ),
-        #[cfg(windows)]
-        [arg, key] if arg == "select-service-display" => report_media(
-            key.to_str()
-                .filter(|key| usbprint::valid_display_key(key))
-                .ok_or_else(|| "Invalid selected display.".into())
-                .and_then(service::set_stopped_preference),
-        ),
-        #[cfg(windows)]
-        [arg] if arg == "list-verified-displays" => report_media(with_usb_deadline(12, || {
-            let selected = settings::preferred_display(true).map_err(|error| error.to_string())?;
-            let list = usbprint::list_verified(None, selected.as_deref())?;
-            println!("{list}");
-            Ok(())
-        })),
-        #[cfg(windows)]
-        [arg, folder] if arg == "create-shortcut" => report_media(
-            windows::shortcut::create(folder.as_ref())
-                .map(drop)
-                .map_err(|error| error.to_string()),
-        ),
-        #[cfg(windows)]
-        [arg] if arg == "stop" => report_media(service::stop_playback()),
-        #[cfg(windows)]
-        [arg, path] if arg == "show-image" || arg == "show" => {
-            show(path.as_ref(), arg == "show-image", None, false, 0)
-        }
-        #[cfg(windows)]
-        [arg, path, duration] if arg == "show-image" || arg == "show" => {
-            if duration == "--keepalive" {
-                return show(path.as_ref(), arg == "show-image", None, true, 0);
-            }
-            match duration
-                .to_str()
-                .and_then(|value| value.parse::<u32>().ok())
-            {
-                Some(seconds @ 1..=3600) => {
-                    show(path.as_ref(), arg == "show-image", Some(seconds), false, 0)
-                }
-                _ => {
-                    eprintln!("Specify keepalive duration from 1 to 3600 seconds or --keepalive.");
-                    ExitCode::from(2)
-                }
-            }
-        }
-        #[cfg(windows)]
-        [arg, path, seconds, pause] if arg == "show-image" => {
-            let duration = |value: &std::ffi::OsStr| value.to_str()?.parse::<u32>().ok();
-            match (duration(seconds), duration(pause)) {
-                (Some(seconds @ 1..=3600), Some(pause @ 1..=3600)) => {
-                    show(path.as_ref(), true, Some(seconds), false, pause)
-                }
-                _ => {
-                    eprintln!(
-                        "Specify both Ping and receive-only durations from 1 to 3600 seconds."
-                    );
-                    ExitCode::from(2)
-                }
-            }
-        }
         [arg] if arg == "--help" || arg == "-h" => {
             println!("{HELP}");
             ExitCode::SUCCESS
@@ -135,161 +28,270 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         _ => {
-            eprintln!("{HELP}");
+            eprintln!("RustyKanali requires Windows.");
             ExitCode::from(2)
         }
     }
 }
 
-fn report_inspect() -> ExitCode {
-    #[cfg(windows)]
-    let result = with_usb_deadline(14, usbprint::Session::inspect);
-    #[cfg(not(windows))]
-    let result: Result<(), String> = Err("the USB query backend requires Windows".into());
-
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("Inspect failed: {error}");
-            ExitCode::from(1)
-        }
-    }
-}
-
-fn report_probe() -> ExitCode {
-    match count_interfaces() {
-        Ok(0) => {
-            eprintln!("No recognized TRYX display USB interface found.");
-            ExitCode::from(1)
-        }
-        Ok(count) => {
-            println!("TRYX: {count} connected display USB interface(s)");
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            eprintln!("Probe failed: {error}");
-            ExitCode::from(1)
-        }
-    }
-}
-
-fn count_interfaces() -> Result<usize, String> {
-    #[cfg(windows)]
-    {
-        windows::count_display_interfaces()
-    }
-    #[cfg(not(windows))]
-    {
-        Err("the USB discovery backend requires Windows".into())
-    }
+#[cfg(windows)]
+fn main() -> ExitCode {
+    cli::run()
 }
 
 #[cfg(windows)]
-fn show(
-    path: &std::path::Path,
-    image_only: bool,
-    seconds: Option<u32>,
-    persistent: bool,
-    pause_seconds: u32,
-) -> ExitCode {
-    report_media(play(path, image_only, seconds, persistent, pause_seconds))
-}
+mod cli {
+    use std::ffi::{OsStr, OsString};
+    use std::io;
+    use std::path::Path;
+    use std::process::ExitCode;
+    use std::sync::Arc;
 
-#[cfg(windows)]
-fn play(
-    path: &std::path::Path,
-    image_only: bool,
-    seconds: Option<u32>,
-    persistent: bool,
-    pause_seconds: u32,
-) -> Result<(), String> {
-    let service_pid = service::installed_pid()?;
-    let format = windows::connected_format().or_else(|_| {
-        if let Some(pid) = service_pid {
-            let response = service::display_control(pid, None)?;
-            response
-                .rsplit('\t')
-                .next()
-                .and_then(windows::device_format)
-                .ok_or_else(|| "The playback service returned an unrecognized USB identity.".into())
-        } else {
-            with_usb_deadline(12, || {
-                usbprint::Session::open().map(|session| session.format)
-            })
-        }
-    })?;
-    if let Some(pid) = service_pid {
-        if seconds.is_some() {
-            return Err(
-                "Timed USB diagnostics require the Windows service to be uninstalled.".into(),
-            );
-        }
-        let prepared = media::encode(path, image_only, format)?;
-        service::apply(pid, &prepared, persistent)?;
-        desktop::notice(format_args!("Service verified upload and Apply."));
-        if persistent {
-            desktop::notice(format_args!(
-                "USB keepalive is running in the Windows service."
-            ));
-        }
-        return Ok(());
-    }
-    let hold_usb = persistent;
-    let stop = hold_usb.then(usbprint::PlaybackStop::create).transpose()?;
-    let should_stop = || stop.as_ref().is_some_and(usbprint::PlaybackStop::requested);
-    let prepared = media::encode(path, image_only, format)?;
-    if should_stop() {
-        return Ok(());
-    }
-    let layout = media::Layout::Full(prepared);
-    let mut session = with_usb_deadline(layout.usb_timeout(), || media::apply(&layout))?;
-    drop(layout);
-    if seconds.is_some() || hold_usb {
-        with_usb_watchdog(8, |watchdog| {
-            session.keepalive(seconds, pause_seconds, should_stop, || {
-                let _ = watchdog.send(());
-            })
-        })?;
-    }
-    Ok(())
-}
+    use super::HELP;
+    use crate::error::{Context, Result};
+    use crate::logging::{self, Role};
+    use crate::playback::media::{self, Layout};
+    use crate::settings;
+    use crate::windows::service::ipc::{Message, Request, Response};
+    use crate::windows::service::{self, ServiceChange};
+    use crate::windows::usbprint::{self, PlaybackStop, Session};
+    use crate::windows::{self, watchdog};
 
-#[cfg(windows)]
-fn report_media(result: Result<(), String>) -> ExitCode {
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("{error}");
-            ExitCode::from(1)
-        }
-    }
-}
+    /// Seconds for a command that probes the displays.
+    const DISCOVERY_DEADLINE: u64 = 12;
+    /// Seconds for reading a display's identity and file list.
+    const INSPECT_DEADLINE: u64 = 14;
+    /// Seconds without a keepalive heartbeat before the watchdog ends the process.
+    const KEEPALIVE_DEADLINE: u64 = 8;
+    /// Longest timed keepalive for `show` and `show-image`, in seconds.
+    const MAX_KEEPALIVE_SECONDS: u32 = 3600;
 
-#[cfg(windows)]
-fn with_usb_deadline<T>(seconds: u64, work: impl FnOnce() -> T) -> T {
-    with_usb_watchdog(seconds, |_| work())
-}
-
-#[cfg(windows)]
-fn with_usb_watchdog<T>(seconds: u64, work: impl FnOnce(&std::sync::mpsc::Sender<()>) -> T) -> T {
-    // Cover synchronous driver calls and cancellation cleanup in addition to
-    // overlapped waits. Windows owns handle teardown if the watchdog exits.
-    let (progress, watchdog) = std::sync::mpsc::channel::<()>();
-    let guard = std::thread::spawn(move || {
-        loop {
-            match watchdog.recv_timeout(std::time::Duration::from_secs(seconds)) {
-                Ok(()) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    eprintln!("Windows USB driver exceeded the {seconds}-second deadline.");
-                    service::report_watchdog_shutdown();
-                    std::process::exit(1);
+    pub fn run() -> ExitCode {
+        let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+        logging::init(match args.first().and_then(|arg| arg.to_str()) {
+            None | Some("gui") => Role::Desktop,
+            Some("desktop-playback") => Role::PlaybackWorker,
+            Some("service") => Role::Service,
+            Some(_) => Role::Command,
+        });
+        let args: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
+        if let Some(change) = args
+            .first()
+            .and_then(|command| ServiceChange::parse(command))
+        {
+            return match args[1..] {
+                [] => report(service::manage(change, None)),
+                [key] if change.takes_display() => {
+                    report(display_key(key).and_then(|key| service::manage(change, Some(key))))
                 }
+                _ => usage(),
+            };
+        }
+        let text: Vec<Option<&str>> = args.iter().map(|arg| arg.to_str()).collect();
+        match text.as_slice() {
+            [] | [Some("gui")] => crate::desktop::run(),
+            [Some("desktop-playback")] => crate::desktop::play_worker(),
+            [Some("probe")] => report(probe()),
+            [Some("devices")] => report(devices()),
+            [Some("inspect")] => report(watchdog::deadline(INSPECT_DEADLINE, Session::inspect)),
+            [Some("service")] => report(service::dispatch()),
+            [Some("upgrade-service")] => report(service::update::apply()),
+            [Some("list-verified-displays")] => list_verified_displays(),
+            [Some("stop")] => report(service::stop_playback()),
+            [Some("select-service-display"), _] => {
+                report(display_key(args[1]).and_then(service::set_stopped_preference))
+            }
+            [Some("create-shortcut"), _] => report(
+                windows::shortcut::create(Path::new(args[1]))
+                    .map(drop)
+                    .context("Could not create the shortcut."),
+            ),
+            [Some(command @ ("show" | "show-image")), _, rest @ ..] => {
+                show(*command == "show-image", Path::new(args[1]), rest)
+            }
+            [Some("--help" | "-h")] => {
+                println!("{HELP}");
+                ExitCode::SUCCESS
+            }
+            [Some("--version" | "-V")] => {
+                println!("RustyKanali {}", env!("CARGO_PKG_VERSION"));
+                ExitCode::SUCCESS
+            }
+            _ => usage(),
+        }
+    }
+
+    fn usage() -> ExitCode {
+        eprintln!("{HELP}");
+        ExitCode::from(2)
+    }
+
+    fn report(result: Result<()>) -> ExitCode {
+        match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                log::error!("{error}");
+                eprintln!("{error}");
+                ExitCode::FAILURE
             }
         }
-    });
-    let result = work(&progress);
-    drop(progress);
-    guard.join().expect("USB watchdog failed");
-    result
+    }
+
+    fn display_key(argument: &OsStr) -> Result<&str> {
+        argument
+            .to_str()
+            .filter(|key| usbprint::valid_display_key(key))
+            .ok_or_else(|| "Invalid selected display.".into())
+    }
+
+    fn probe() -> Result<()> {
+        match windows::count_display_interfaces()? {
+            0 => Err(windows::no_display()),
+            count => {
+                println!("TRYX: {count} connected display USB interface(s)");
+                Ok(())
+            }
+        }
+    }
+
+    fn devices() -> Result<()> {
+        let displays = windows::detected_displays()?;
+        if displays.is_empty() {
+            println!("No known TRYX printer interfaces detected.");
+        }
+        for display in displays {
+            let model = display.model;
+            let (width, height) = model.format.dimensions();
+            let split = if model.format.supports_split() {
+                ", split screen"
+            } else {
+                ""
+            };
+            println!(
+                "{} (391A:{}), {width} x {height}, playback and brightness{split}",
+                model.name,
+                model.product_id.to_ascii_uppercase()
+            );
+        }
+        Ok(())
+    }
+
+    /// Probes the displays for the desktop while the service is stopped and
+    /// writes the result as one message to standard output.
+    fn list_verified_displays() -> ExitCode {
+        let result = watchdog::deadline(DISCOVERY_DEADLINE, || {
+            let selected = settings::preferred_display(true)
+                .context("Could not read the service display preference.")?;
+            usbprint::list_verified(None, selected.as_deref())
+        });
+        match Message::Reply(result.map(Response::Displays)).write_to(io::stdout().lock()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                log::error!("Could not write the display list. {error}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+
+    /// How long `show` holds the USB link after the upload.
+    enum Hold {
+        /// Release the display at once.
+        None,
+        /// Ping for some seconds, then only read for some more. A diagnostic.
+        Timed { seconds: u32, pause_seconds: u32 },
+        /// Hold the display until `stop`.
+        UntilStopped,
+    }
+
+    fn show(image_only: bool, path: &Path, rest: &[Option<&str>]) -> ExitCode {
+        let durations: Vec<Option<u32>> = rest
+            .iter()
+            .map(|value| {
+                value
+                    .and_then(|value| value.parse::<u32>().ok())
+                    .filter(|seconds| (1..=MAX_KEEPALIVE_SECONDS).contains(seconds))
+            })
+            .collect();
+        let hold = match (rest, durations.as_slice()) {
+            ([], _) => Hold::None,
+            ([Some("--keepalive")], _) => Hold::UntilStopped,
+            (_, &[Some(seconds)]) => Hold::Timed {
+                seconds,
+                pause_seconds: 0,
+            },
+            (_, &[Some(seconds), Some(pause_seconds)]) if image_only => Hold::Timed {
+                seconds,
+                pause_seconds,
+            },
+            _ => {
+                eprintln!(
+                    "Specify durations from 1 to {MAX_KEEPALIVE_SECONDS} seconds, or --keepalive."
+                );
+                return ExitCode::from(2);
+            }
+        };
+        report(play(path, image_only, hold))
+    }
+
+    fn play(path: &Path, image_only: bool, hold: Hold) -> Result<()> {
+        let service_pid = service::installed_pid()?;
+        let format = match windows::connected_format() {
+            Ok(format) => format,
+            // Several displays are connected. Ask whoever holds the selection.
+            Err(_) => match service_pid {
+                Some(pid) => {
+                    let status = service::call(pid, &Request::ReadDisplay)?.into_display()?;
+                    windows::device_format(&status.product_id)
+                        .ok_or("The playback service returned an unrecognized USB identity.")?
+                }
+                None => {
+                    watchdog::deadline(DISCOVERY_DEADLINE, || Session::open().map(|s| s.format))?
+                }
+            },
+        };
+
+        if let Some(pid) = service_pid {
+            let keep = match hold {
+                Hold::None => false,
+                Hold::UntilStopped => true,
+                Hold::Timed { .. } => {
+                    return Err(
+                        "Timed USB diagnostics require the Windows service to be uninstalled."
+                            .into(),
+                    );
+                }
+            };
+            let layout = Arc::new(Layout::Full(media::encode(path, image_only, format)?));
+            service::call(pid, &Request::Apply { layout, keep })?.into_done()?;
+            println!("The service uploaded and applied the media.");
+            if keep {
+                println!("The Windows service keeps the display playing.");
+            }
+            return Ok(());
+        }
+
+        let stop = matches!(hold, Hold::UntilStopped)
+            .then(PlaybackStop::create)
+            .transpose()?;
+        let stopped = || stop.as_ref().is_some_and(PlaybackStop::requested);
+        let layout = Layout::Full(media::encode(path, image_only, format)?);
+        if stopped() {
+            return Ok(());
+        }
+        let mut session = watchdog::deadline(layout.usb_timeout(), || media::apply(&layout))?;
+        drop(layout);
+        let (seconds, pause_seconds) = match hold {
+            Hold::None => return Ok(()),
+            Hold::Timed {
+                seconds,
+                pause_seconds,
+            } => (Some(seconds), pause_seconds),
+            Hold::UntilStopped => (None, 0),
+        };
+        watchdog::watched(KEEPALIVE_DEADLINE, |heartbeat| {
+            session.keepalive(seconds, pause_seconds, stopped, || {
+                let _ = heartbeat.send(());
+            })
+        })
+    }
 }

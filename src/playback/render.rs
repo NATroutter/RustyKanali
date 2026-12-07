@@ -3,6 +3,8 @@ use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
 use super::media::{MAX_MEDIA_STREAM, Prepared, Target};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,7 +63,7 @@ fn input(path: &Path, image_only: bool) -> Result<(Command, Kind), String> {
         _ => return Err("Select a PNG, JPEG, BMP, GIF, MP4, MOV, MKV, WebM or AVI file.".into()),
     };
     let mut command = Command::new(crate::settings::ffmpeg().map_err(|error| error.to_string())?);
-    command.creation_flags(0x0800_0000).args([
+    command.creation_flags(CREATE_NO_WINDOW).args([
         "-nostdin",
         "-hide_banner",
         "-protocol_whitelist",

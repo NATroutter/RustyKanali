@@ -1,35 +1,104 @@
+//! User settings, kept as one JSON file in the per-user data folder.
+//!
+//! Inside the Windows service the data folder resolves to the LocalService
+//! profile, so the service and the desktop never share settings. Values that
+//! both need, such as the service's display, live in the registry instead.
+
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io;
+use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
+use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use serde::{Deserialize, Serialize};
+use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::UI::Shell::{
+    FOLDERID_LocalAppData, FOLDERID_ProgramFiles, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath,
+};
+use windows_sys::core::GUID;
+
+const SETTINGS_FILE: &str = "settings.json";
+/// Held while a process reads, changes and writes the settings file.
+const LOCK_FILE: &str = "settings.lock";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+struct Settings {
+    /// Use the FFmpeg on PATH instead of `ffmpeg_path`.
+    automatic_ffmpeg: bool,
+    ffmpeg_path: Option<PathBuf>,
+    update_checks: bool,
+    /// A release that the user chose not to be told about again.
+    ignored_release: Option<String>,
+    /// Whether the service should resume playback after it starts.
+    service_playback: bool,
+    /// Interface key of the display that standalone playback uses.
+    preferred_display: Option<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            automatic_ffmpeg: true,
+            ffmpeg_path: None,
+            update_checks: true,
+            ignored_release: None,
+            service_playback: false,
+            preferred_display: None,
+        }
+    }
+}
+
+/// Per-user data folder.
 fn directory() -> io::Result<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .map(|path| PathBuf::from(path).join("RustyKanali"))
-        .ok_or_else(|| io::Error::other("LOCALAPPDATA is unavailable"))
+    Ok(known_folder(&FOLDERID_LocalAppData)?.join("RustyKanali"))
 }
 
-fn read(name: &str) -> io::Result<Option<String>> {
-    read_path(&directory()?.join(name))
+fn current() -> io::Result<Settings> {
+    load(&directory()?)
 }
 
-fn read_path(path: &Path) -> io::Result<Option<String>> {
-    match fs::read_to_string(path) {
-        Ok(value) if value.is_empty() => Ok(None),
-        Ok(value) => Ok(Some(value)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+fn change(apply: impl FnOnce(&mut Settings)) -> io::Result<()> {
+    update(&directory()?, apply)
+}
+
+fn load(directory: &Path) -> io::Result<Settings> {
+    match fs::read(directory.join(SETTINGS_FILE)) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+            log::warn!("The settings file is damaged and was reset. {error}");
+            Settings::default()
+        })),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => legacy::load(directory),
         Err(error) => Err(error),
     }
 }
 
-fn save(name: &str, value: &str) -> io::Result<()> {
-    save_at(&directory()?, name, value)
+/// Reads, changes and writes the settings while holding the settings lock,
+/// so concurrent processes of the same user do not lose each other's changes.
+fn update(directory: &Path, apply: impl FnOnce(&mut Settings)) -> io::Result<()> {
+    fs::create_dir_all(directory)?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join(LOCK_FILE))?;
+    lock.lock()?;
+    let mut settings = load(directory)?;
+    apply(&mut settings);
+    let mut contents = serde_json::to_vec_pretty(&settings)?;
+    contents.push(b'\n');
+    replace_file(directory, SETTINGS_FILE, &contents)?;
+    legacy::remove(directory);
+    Ok(())
 }
 
-fn save_at(directory: &Path, name: &str, value: &str) -> io::Result<()> {
+/// Writes a new file next to the old one and renames it over the old one, so
+/// readers never see a partly written file.
+fn replace_file(directory: &Path, name: &str, contents: &[u8]) -> io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    fs::create_dir_all(directory)?;
     let temporary = directory.join(format!(
         ".{name}.{}.{}",
         std::process::id(),
@@ -37,11 +106,9 @@ fn save_at(directory: &Path, name: &str, value: &str) -> io::Result<()> {
     ));
     let result = (|| {
         use io::Write;
-        let mut file = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)?;
-        file.write_all(value.as_bytes())?;
+        let mut file = fs::File::create_new(&temporary)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
         drop(file);
         fs::rename(&temporary, directory.join(name))
     })();
@@ -51,9 +118,74 @@ fn save_at(directory: &Path, name: &str, value: &str) -> io::Result<()> {
     result
 }
 
+/// Settings of RustyKanali 0.1, which kept one file per value. They are read
+/// until the first change writes the settings file, then removed.
+mod legacy {
+    use std::fs;
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    use super::Settings;
+
+    const FILES: [&str; 6] = [
+        "ffmpeg-mode",
+        "ffmpeg-path",
+        "update-checks",
+        "ignored-release",
+        "service-playback",
+        "preferred-display",
+    ];
+
+    pub(super) fn load(directory: &Path) -> io::Result<Settings> {
+        let read = |name: &str| match fs::read_to_string(directory.join(name)) {
+            Ok(value) if value.is_empty() => Ok(None),
+            Ok(value) => Ok(Some(value)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        };
+        let ffmpeg_path = read("ffmpeg-path")?.map(PathBuf::from);
+        Ok(Settings {
+            automatic_ffmpeg: match read("ffmpeg-mode")?.as_deref() {
+                Some("auto") => true,
+                Some("manual") => false,
+                _ => ffmpeg_path.is_none(),
+            },
+            ffmpeg_path,
+            update_checks: read("update-checks")?.as_deref() != Some("off"),
+            ignored_release: read("ignored-release")?,
+            service_playback: read("service-playback")?.as_deref() == Some("on"),
+            preferred_display: read("preferred-display")?,
+        })
+    }
+
+    pub(super) fn remove(directory: &Path) {
+        for name in FILES {
+            match fs::remove_file(directory.join(name)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => log::warn!("Could not remove the old setting {name}. {error}"),
+            }
+        }
+    }
+}
+
+pub fn log_directory() -> io::Result<PathBuf> {
+    Ok(directory()?.join("Logs"))
+}
+
+pub fn media_cache() -> io::Result<PathBuf> {
+    Ok(directory()?.join("MediaCache"))
+}
+
+pub fn default_install_folder() -> io::Result<PathBuf> {
+    Ok(directory()?.join("FFmpeg"))
+}
+
 pub fn ffmpeg() -> io::Result<OsString> {
-    if !automatic_ffmpeg()? {
-        return configured_ffmpeg()?
+    let settings = current()?;
+    if !settings.automatic_ffmpeg {
+        return settings
+            .ffmpeg_path
             .map(PathBuf::into_os_string)
             .ok_or_else(|| io::Error::other("Choose an FFmpeg folder in Settings."));
     }
@@ -61,19 +193,15 @@ pub fn ffmpeg() -> io::Result<OsString> {
 }
 
 pub fn configured_ffmpeg() -> io::Result<Option<PathBuf>> {
-    Ok(read("ffmpeg-path")?.map(PathBuf::from))
+    Ok(current()?.ffmpeg_path)
 }
 
 pub fn automatic_ffmpeg() -> io::Result<bool> {
-    match read("ffmpeg-mode")?.as_deref() {
-        Some("auto") => Ok(true),
-        Some("manual") => Ok(false),
-        _ => Ok(configured_ffmpeg()?.is_none()),
-    }
+    Ok(current()?.automatic_ffmpeg)
 }
 
 pub fn set_automatic_ffmpeg(enabled: bool) -> io::Result<()> {
-    save("ffmpeg-mode", if enabled { "auto" } else { "manual" })
+    change(|settings| settings.automatic_ffmpeg = enabled)
 }
 
 pub fn set_ffmpeg(path: &Path) -> io::Result<()> {
@@ -85,123 +213,78 @@ pub fn set_ffmpeg(path: &Path) -> io::Result<()> {
     {
         return Err(io::Error::other("Choose an existing ffmpeg.exe file."));
     }
-    let path = path
-        .to_str()
-        .ok_or_else(|| io::Error::other("Unsupported characters in FFmpeg path"))?;
-    save("ffmpeg-path", path)
-}
-
-pub fn default_install_folder() -> io::Result<PathBuf> {
-    Ok(directory()?.join("FFmpeg"))
+    if path.to_str().is_none() {
+        return Err(io::Error::other("Unsupported characters in FFmpeg path"));
+    }
+    change(|settings| settings.ffmpeg_path = Some(path.to_owned()))
 }
 
 pub fn update_checks() -> io::Result<bool> {
-    Ok(read("update-checks")?.as_deref() != Some("off"))
+    Ok(current()?.update_checks)
 }
 
 pub fn set_update_checks(enabled: bool) -> io::Result<()> {
-    save("update-checks", if enabled { "on" } else { "off" })
+    change(|settings| settings.update_checks = enabled)
 }
 
 pub fn ignored_release() -> io::Result<Option<String>> {
-    read("ignored-release")
+    Ok(current()?.ignored_release)
 }
 
 pub fn ignore_release(version: &str) -> io::Result<()> {
-    save("ignored-release", version)
-}
-
-pub fn media_cache() -> io::Result<PathBuf> {
-    Ok(directory()?.join("MediaCache"))
+    change(|settings| settings.ignored_release = Some(version.to_owned()))
 }
 
 pub fn service_playback() -> io::Result<bool> {
-    Ok(read_path(&service_directory()?.join("service-playback"))?.as_deref() == Some("on"))
+    Ok(current()?.service_playback)
 }
 
+pub fn set_service_playback(enabled: bool) -> io::Result<()> {
+    change(|settings| settings.service_playback = enabled)
+}
+
+/// The display chosen for playback. The service keeps its choice in the
+/// registry, because it runs under another account than the desktop.
 pub fn preferred_display(service: bool) -> io::Result<Option<String>> {
     if service {
-        crate::windows::service::preferred_display()
+        crate::windows::service::registry::preferred_display()
     } else {
-        read("preferred-display")
+        Ok(current()?.preferred_display)
     }
 }
 
 pub fn set_preferred_display(service: bool, key: &str) -> io::Result<()> {
     if service {
-        crate::windows::service::save_preferred_display(key)
+        crate::windows::service::registry::save_preferred_display(key)
     } else {
-        save("preferred-display", key)
+        change(|settings| settings.preferred_display = Some(key.to_owned()))
     }
-}
-
-pub fn set_service_playback(enabled: bool) -> io::Result<()> {
-    save_at(
-        &service_directory()?,
-        "service-playback",
-        if enabled { "on" } else { "off" },
-    )
-}
-
-#[repr(C)]
-struct Guid(u32, u16, u16, [u8; 8]);
-
-fn service_directory() -> io::Result<PathBuf> {
-    const LOCAL_APP_DATA: Guid = Guid(
-        0xf1b32785,
-        0x6fba,
-        0x4fcf,
-        [0x9d, 0x55, 0x7b, 0x8e, 0x7f, 0x15, 0x70, 0x91],
-    );
-    Ok(known_folder(&LOCAL_APP_DATA)?.join("RustyKanali"))
 }
 
 pub fn program_files() -> io::Result<PathBuf> {
-    const PROGRAM_FILES: Guid = Guid(
-        0x905e63b6,
-        0xc1bf,
-        0x494e,
-        [0xb2, 0x9c, 0x65, 0xb7, 0x32, 0xd3, 0xd2, 0x1a],
-    );
-    known_folder(&PROGRAM_FILES)
+    known_folder(&FOLDERID_ProgramFiles)
 }
 
-fn known_folder(id: &Guid) -> io::Result<PathBuf> {
-    use std::{ffi::c_void, os::windows::ffi::OsStringExt, ptr::null_mut};
-
-    #[link(name = "shell32")]
-    unsafe extern "system" {
-        fn SHGetKnownFolderPath(
-            id: *const Guid,
-            flags: u32,
-            token: *mut c_void,
-            path: *mut *mut u16,
-        ) -> i32;
-    }
-
-    #[link(name = "ole32")]
-    unsafe extern "system" {
-        fn CoTaskMemFree(memory: *mut c_void);
-    }
-
+fn known_folder(id: &GUID) -> io::Result<PathBuf> {
     let mut path = null_mut();
-    let result = unsafe { SHGetKnownFolderPath(id, 0x4000, null_mut(), &mut path) };
-    if result < 0 || path.is_null() {
-        unsafe {
-            CoTaskMemFree(path.cast());
-        }
-        return Err(io::Error::other(format!(
-            "Could not locate Windows folder ({result:#x})"
-        )));
-    }
-    let mut length = 0;
-    let folder = unsafe {
-        while *path.add(length) != 0 {
-            length += 1;
-        }
-        let folder = OsString::from_wide(std::slice::from_raw_parts(path, length));
-        CoTaskMemFree(path.cast());
+    // DONT_VERIFY: the folder may not exist yet for a fresh service profile.
+    let result =
+        unsafe { SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY as u32, null_mut(), &mut path) };
+    // The shell allocates the buffer even on failure, and the caller frees it.
+    let folder = (!path.is_null()).then(|| {
+        let folder = unsafe {
+            let length = (0..).take_while(|&index| *path.add(index) != 0).count();
+            OsString::from_wide(std::slice::from_raw_parts(path, length))
+        };
+        unsafe { CoTaskMemFree(path.cast()) };
         folder
-    };
-    Ok(PathBuf::from(folder))
+    });
+    match folder {
+        Some(folder) if result >= 0 => Ok(PathBuf::from(folder)),
+        _ => Err(io::Error::from_raw_os_error(result)),
+    }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/settings.rs"]
+mod tests;

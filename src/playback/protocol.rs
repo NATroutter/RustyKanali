@@ -1,5 +1,25 @@
 pub const MAX_PAYLOAD: usize = 1024 * 1024;
 
+/// TRYX command numbers. A reply uses the request number plus 400.
+pub mod command {
+    pub const PING: u64 = 10;
+    pub const DEVICE_INFO: u64 = 100;
+    pub const SYSTEM_INFO: u64 = 102;
+    pub const FILE_LIST: u64 = 103;
+    pub const READ_CONFIG: u64 = 104;
+    pub const WRITE_CONFIG: u64 = 200;
+    /// Applies the stored configuration. Its optional acknowledgement uses
+    /// the WRITE_CONFIG reply number.
+    pub const ACTIVATE: u64 = 201;
+    pub const TRANSFER_BEGIN: u64 = 400;
+    pub const TRANSFER_DATA: u64 = 401;
+    pub const TRANSFER_END: u64 = 402;
+
+    pub const fn reply(command: u64) -> u64 {
+        command + 400
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum Query {
     DeviceInfo,
@@ -16,15 +36,15 @@ impl Query {
 
     pub fn request(self, track: u64) -> Vec<u8> {
         match self {
-            Self::DeviceInfo => request(1, track, 100, b"\x0a\x02NA"),
-            Self::FileList => request(1, track, 103, &[]),
+            Self::DeviceInfo => request(1, track, command::DEVICE_INFO, b"\x0a\x02NA"),
+            Self::FileList => request(1, track, command::FILE_LIST, &[]),
         }
     }
 
     pub fn response(self, payload: &[u8], track: u64) -> Result<Option<Vec<String>>, String> {
         let expected = match self {
-            Self::DeviceInfo => 500,
-            Self::FileList => 503,
+            Self::DeviceInfo => command::reply(command::DEVICE_INFO),
+            Self::FileList => command::reply(command::FILE_LIST),
         };
         response_body(payload, track, expected, false)?
             .map(|body| match self {
@@ -131,7 +151,7 @@ pub fn check_periodic_response(payload: &[u8]) -> Result<bool, String> {
     Ok(accepted)
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub struct DeviceInfo {
     fields: [Option<String>; 5],
 }

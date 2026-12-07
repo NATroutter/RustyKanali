@@ -1,15 +1,17 @@
+use crate::error::Context;
 use crate::playback::protocol::{
-    fields, put_integer, put_message, raw_fields, request, response_body,
+    command, fields, put_integer, put_message, raw_fields, request, response_body,
 };
 use crate::windows::usbprint::Session;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const MAX_MEDIA_STREAM: usize = 64 * 1024 * 1024;
 pub const MAX_LAYOUT_PAYLOAD: usize = 2 * (MAX_MEDIA_STREAM + 21);
 const CHUNK_SIZE: usize = 64 * 1024;
+const TURRIS_CHUNK_SIZE: usize = 256 * 1024;
 const TURRIS_TRANSFER_TRACK: u64 = 981_521;
 const MEDIA_END: &[u8] = b"\x0a\x05media";
 
@@ -151,11 +153,6 @@ impl Prepared {
 
     pub fn new(kind: u8, target: Target, bytes: Vec<u8>) -> Result<Self, String> {
         Self::from_cache(new_id(), kind, target, bytes)
-    }
-
-    pub fn from_wire(kind: u8, bytes: Vec<u8>) -> Result<Self, String> {
-        let (target, kind) = Target::decode(kind, false).ok_or("Unsupported media format.")?;
-        Self::new(kind, target, bytes)
     }
 
     pub fn from_cache(id: u128, kind: u8, target: Target, bytes: Vec<u8>) -> Result<Self, String> {
@@ -332,13 +329,15 @@ pub fn encode(path: &Path, image_only: bool, format: Format) -> Result<Prepared,
     )
 }
 
-pub fn apply(layout: &Layout<Prepared>) -> Result<Session, String> {
+pub fn apply(layout: &Layout<Prepared>) -> crate::error::Result<Session> {
     let mut session = Session::open()?;
     apply_to(&mut session, layout)?;
     Ok(session)
 }
 
-pub fn apply_to(session: &mut Session, layout: &Layout<Prepared>) -> Result<(), String> {
+/// Uploads missing media, selects it and verifies the selection by reading
+/// the configuration back.
+pub fn apply_to(session: &mut Session, layout: &Layout<Prepared>) -> crate::error::Result<()> {
     let split = matches!(layout, Layout::Split(..));
     let target =
         Target::new(session.format, split).ok_or("This display does not support split screen.")?;
@@ -352,14 +351,14 @@ pub fn apply_to(session: &mut Session, layout: &Layout<Prepared>) -> Result<(), 
         Layout::Full(item) => Layout::Full(item.name()),
         Layout::Split(left, right) => Layout::Split(left.name(), right.name()),
     };
-    let config = writable_config(session).map_err(|e| format!("configuration preflight: {e}"))?;
+    let config = writable_config(session).context("Configuration preflight failed.")?;
     let updated = select_media(&config, &names)?;
     let updated = if session.format == Format::Turris {
         display_config(&updated, 1, 1)?
     } else {
         updated
     };
-    let catalog = query(session, 103, 503, &[])?;
+    let catalog = query(session, command::FILE_LIST, &[])?;
     let mut uploaded = None;
     for (item, name) in layout.items().zip(names.items()) {
         if uploaded == Some(name) || catalog_has(&catalog, name, Some(item.bytes.len()))? {
@@ -376,12 +375,12 @@ pub fn apply_to(session: &mut Session, layout: &Layout<Prepared>) -> Result<(), 
 
     write_config(session, &updated)?;
     activate(session, true, |config| verify_selection(config, &names))?;
-    crate::desktop::notice(format_args!("Apply verified by configuration readback"));
+    log::info!("Apply verified by configuration readback.");
     Ok(())
 }
 
-fn upload(session: &mut Session, name: &str, data: &[u8]) -> Result<(), String> {
-    crate::desktop::notice(format_args!("Uploading {name} ({} bytes)", data.len()));
+fn upload(session: &mut Session, name: &str, data: &[u8]) -> crate::error::Result<()> {
+    log::info!("Uploading {name} ({} bytes).", data.len());
     let track = if session.format == Format::Turris {
         TURRIS_TRANSFER_TRACK
     } else {
@@ -390,27 +389,33 @@ fn upload(session: &mut Session, name: &str, data: &[u8]) -> Result<(), String> 
     let mut begin = Vec::new();
     put_message(&mut begin, 1, name.as_bytes());
     put_integer(&mut begin, 2, data.len() as u64);
-    transfer(session, track, 400, &begin, "begin")?;
+    transfer(session, track, command::TRANSFER_BEGIN, &begin, "begin")?;
     let chunk_size = if session.format == Format::Turris {
-        256 * 1024
+        TURRIS_CHUNK_SIZE
     } else {
         CHUNK_SIZE
     };
     for chunk in data.chunks(chunk_size) {
         let mut body = Vec::new();
         put_message(&mut body, 1, chunk);
-        transfer(session, track, 401, &body, "data")?;
+        transfer(session, track, command::TRANSFER_DATA, &body, "data")?;
     }
-    transfer(session, track, 402, MEDIA_END, "end")?;
-    if !catalog_has(&query(session, 103, 503, &[])?, name, Some(data.len()))? {
+    transfer(session, track, command::TRANSFER_END, MEDIA_END, "end")?;
+    if !catalog_has(
+        &query(session, command::FILE_LIST, &[])?,
+        name,
+        Some(data.len()),
+    )? {
         return Err("Upload acknowledged but the file name, size and writable media entry could not be verified.".into());
     }
     Ok(())
 }
 
-pub fn resume(preferred: Option<&str>) -> Result<Option<Session>, String> {
+/// Opens the display and restarts RustyKanali media that it already stores.
+/// Returns `None` when the display shows something else.
+pub fn resume(preferred: Option<&str>) -> crate::error::Result<Option<Session>> {
     let mut session = Session::open_selected(preferred)?;
-    let config = query(&mut session, 104, 504, &[])?;
+    let config = query(&mut session, command::READ_CONFIG, &[])?;
     let Ok(names) = selection(&config) else {
         return Ok(None);
     };
@@ -424,7 +429,7 @@ pub fn resume(preferred: Option<&str>) -> Result<Option<Session>, String> {
     {
         return Ok(None);
     }
-    let catalog = query(&mut session, 103, 503, &[])?;
+    let catalog = query(&mut session, command::FILE_LIST, &[])?;
     let entries = crate::playback::protocol::catalog(&catalog)?;
     if !names.items().all(|name| {
         entries.iter().any(|entry| {
@@ -445,55 +450,83 @@ fn activate<T>(
     session: &mut Session,
     media_changed: bool,
     verify: impl Fn(&[u8]) -> Result<T, String>,
-) -> Result<T, String> {
+) -> crate::error::Result<T> {
     let activation = session.next_track();
     session
-        .write(request(1, activation, 201, &[]))
-        .map_err(|e| format!("configuration stored but activation outcome unconfirmed: {e}"))?;
+        .write(request(1, activation, command::ACTIVATE, &[]))
+        .context("The configuration is stored, but its activation is unconfirmed.")?;
     if media_changed && session.format == Format::Turris {
         // Turris uses a media transfer end message to restart the selected file.
-        if let Err(error) = transfer(session, TURRIS_TRANSFER_TRACK, 402, MEDIA_END, "restart") {
-            crate::desktop::notice(format_args!("Media restart: {error}"));
+        let restart = transfer(
+            session,
+            TURRIS_TRANSFER_TRACK,
+            command::TRANSFER_END,
+            MEDIA_END,
+            "restart",
+        );
+        if let Err(error) = restart {
+            log::warn!("Media restart failed. {error}");
         }
     }
     let readback = session.next_track();
     session
-        .exchange(request(1, readback, 104, &[]), |payload| {
+        .exchange(request(1, readback, command::READ_CONFIG, &[]), |payload| {
             // An optional activation acknowledgement can arrive ahead of readback.
-            response_body(payload, activation, 600, false)?;
-            let Some(config) = response_body(payload, readback, 504, false)? else {
+            response_body(
+                payload,
+                activation,
+                command::reply(command::WRITE_CONFIG),
+                false,
+            )?;
+            let Some(config) = response_body(
+                payload,
+                readback,
+                command::reply(command::READ_CONFIG),
+                false,
+            )?
+            else {
                 return Ok(None);
             };
             verify(config).map(Some)
         })
-        .map_err(|e| format!("configuration stored but Apply readback failed: {e}"))
+        .context("The configuration is stored, but its readback failed.")
 }
 
-pub fn display_info(session: &mut Session) -> Result<String, String> {
-    let config = query(session, 104, 504, &[])?;
+/// What a display reports about itself and its playback.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DisplayStatus {
+    /// USB product ID of the display that answered.
+    pub product_id: String,
+    pub brightness: u8,
+    pub firmware: String,
+    pub app: String,
+    /// Selected media file names: one for full screen, two for split screen.
+    pub media: Vec<String>,
+}
+
+pub fn display_status(session: &mut Session) -> crate::error::Result<DisplayStatus> {
+    let config = query(session, command::READ_CONFIG, &[])?;
     let config = if session.format == Format::Turris {
         complete_turris_config(&config, &[])?
     } else {
         config
     };
-    let brightness = brightness(&config)?;
-    let clean = |value: &str| value.replace(['\n', '\r', '\t'], " ");
-    let (first, second) = match selection(&config) {
-        Ok(Layout::Full(first)) => (first, String::new()),
-        Ok(Layout::Split(left, right)) => (left, right),
-        Err(_) => (String::new(), String::new()),
+    let media = match selection(&config) {
+        Ok(Layout::Full(name)) => vec![name],
+        Ok(Layout::Split(left, right)) => vec![left, right],
+        Err(_) => Vec::new(),
     };
-    Ok(format!(
-        "{brightness}\t{}\t{}\t{}\t{}\t{}",
-        clean(session.info.firmware()),
-        clean(session.info.app()),
-        clean(&first),
-        clean(&second),
-        session.id
-    ))
+    Ok(DisplayStatus {
+        product_id: session.id.to_owned(),
+        brightness: brightness(&config)?,
+        firmware: session.info.firmware().to_owned(),
+        app: session.info.app().to_owned(),
+        media,
+    })
 }
 
-pub fn set_brightness(session: &mut Session, level: u8) -> Result<String, String> {
+/// Sets the brightness and returns the level that the display confirmed.
+pub fn set_brightness(session: &mut Session, level: u8) -> crate::error::Result<u8> {
     if level > 100 {
         return Err("Brightness must be between 0 and 100.".into());
     }
@@ -507,35 +540,38 @@ pub fn set_brightness(session: &mut Session, level: u8) -> Result<String, String
                 "The cooler reported {actual}% brightness after the change."
             ));
         }
-        Ok(actual.to_string())
+        Ok(actual)
     })
 }
 
-fn write_config(session: &mut Session, config: &[u8]) -> Result<(), String> {
+fn write_config(session: &mut Session, config: &[u8]) -> crate::error::Result<()> {
     let timeout = match session.format {
-        Format::Stage => 1_000,
-        Format::Turris => 300,
-        _ => return query(session, 200, 600, config).map(drop),
+        Format::Stage => Duration::from_millis(1_000),
+        Format::Turris => Duration::from_millis(300),
+        _ => return query(session, command::WRITE_CONFIG, config).map(drop),
     };
     // These devices can store a configuration without acknowledging the write.
     // The following activation must still confirm the change by reading it back.
     let track = session.next_track();
     session
         .exchange_optional(
-            request(1, track, 200, config),
-            std::time::Duration::from_millis(timeout),
-            |payload| Ok(response_body(payload, track, 600, false)?.map(|_| ())),
+            request(1, track, command::WRITE_CONFIG, config),
+            timeout,
+            |payload| {
+                let reply = command::reply(command::WRITE_CONFIG);
+                Ok::<_, String>(response_body(payload, track, reply, false)?.map(drop))
+            },
         )
         .map(drop)
 }
 
-fn writable_config(session: &mut Session) -> Result<Vec<u8>, String> {
-    let config = query(session, 104, 504, &[])?;
+fn writable_config(session: &mut Session) -> crate::error::Result<Vec<u8>> {
+    let config = query(session, command::READ_CONFIG, &[])?;
     if session.format != Format::Turris {
         return Ok(config);
     }
-    let system = query(session, 102, 502, b"\x0a\x02NA").unwrap_or_default();
-    complete_turris_config(&config, &system)
+    let system = query(session, command::SYSTEM_INFO, b"\x0a\x02NA").unwrap_or_default();
+    Ok(complete_turris_config(&config, &system)?)
 }
 
 fn complete_turris_config(config: &[u8], system: &[u8]) -> Result<Vec<u8>, String> {
@@ -597,8 +633,9 @@ fn complete_turris_config(config: &[u8], system: &[u8]) -> Result<Vec<u8>, Strin
     Ok(updated)
 }
 
-pub fn automatic_keepalive(session: &mut Session) -> Result<bool, String> {
-    let system = query(session, 102, 502, b"\x0a\x02NA")?;
+/// Whether a Turris display keeps itself alive without host pings.
+pub fn automatic_keepalive(session: &mut Session) -> crate::error::Result<bool> {
+    let system = query(session, command::SYSTEM_INFO, b"\x0a\x02NA")?;
     let mut automatic = false;
     fields(&system, |field, value| {
         if field == 14 {
@@ -660,15 +697,16 @@ fn display_config(config: &[u8], property: u64, setting: u64) -> Result<Vec<u8>,
     Ok(updated)
 }
 
+/// Sends a command and returns the body of its reply.
 fn query(
     session: &mut Session,
-    command: u64,
-    expected: u64,
+    request_command: u64,
     body: &[u8],
-) -> Result<Vec<u8>, String> {
+) -> crate::error::Result<Vec<u8>> {
     let track = session.next_track();
-    session.exchange(request(1, track, command, body), |payload| {
-        Ok(response_body(payload, track, expected, false)?.map(<[u8]>::to_vec))
+    let reply = command::reply(request_command);
+    session.exchange(request(1, track, request_command, body), |payload| {
+        Ok::<_, String>(response_body(payload, track, reply, false)?.map(<[u8]>::to_vec))
     })
 }
 
@@ -678,10 +716,10 @@ fn transfer(
     stage: u64,
     body: &[u8],
     label: &str,
-) -> Result<(), String> {
+) -> crate::error::Result<()> {
     session
         .exchange(request(0, track, stage, body), |payload| {
-            let Some(body) = response_body(payload, track, stage + 400, true)? else {
+            let Some(body) = response_body(payload, track, command::reply(stage), true)? else {
                 return Ok(None);
             };
             let mut status = 0;
@@ -692,11 +730,13 @@ fn transfer(
                 Ok(())
             })?;
             if status != 0 {
-                return Err(format!("device returned transfer status {status}"));
+                return Err(format!("The device returned transfer status {status}."));
             }
             Ok(Some(()))
         })
-        .map_err(|e| format!("upload {label} failed; transfer may be incomplete: {e}"))
+        .context(format_args!(
+            "Upload {label} failed. The transfer may be incomplete."
+        ))
 }
 
 fn catalog_has(catalog: &[u8], name: &str, expected_size: Option<usize>) -> Result<bool, String> {

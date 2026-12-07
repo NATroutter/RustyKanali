@@ -1,6 +1,14 @@
 use super::*;
 
 #[test]
+#[ignore = "needs internet access"]
+fn the_release_check_reaches_github() {
+    // The current build is never newer than itself, so any answer but an
+    // error is a working check.
+    check_for_update().unwrap();
+}
+
+#[test]
 fn update_checks_offer_only_a_newer_stable_version() {
     assert_eq!(newer_release("v0.10.0", "0.9.9").as_deref(), Some("0.10.0"));
     assert_eq!(newer_release("2.0.0", "1.20.99").as_deref(), Some("2.0.0"));

@@ -1,6 +1,5 @@
 use std::fs::{self, OpenOptions};
 use std::io;
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -12,6 +11,8 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 use windows::core::{HRESULT, Interface, PCWSTR, w};
+
+use super::wide;
 
 pub fn create(directory: &Path) -> io::Result<PathBuf> {
     if !directory.is_absolute() {
@@ -89,10 +90,6 @@ fn publish(directory: &Path, source: &[u16]) -> windows::core::Result<PathBuf> {
         }
     }
     unreachable!()
-}
-
-fn wide(path: &Path) -> Vec<u16> {
-    path.as_os_str().encode_wide().chain([0]).collect()
 }
 
 struct ComApartment;

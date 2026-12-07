@@ -1,4 +1,4 @@
-use crate::windows;
+use crate::error::ErrorKind;
 use eframe::egui::{
     self, Align, Align2, Color32, CursorIcon, FontId, Frame, Image, Pos2, Rect, Response, RichText,
     ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2, pos2, vec2,
@@ -230,7 +230,7 @@ impl Desktop {
             .devices
             .as_ref()
             .err()
-            .filter(|error| error.as_str() == windows::DESCRIPTOR_FAILURE);
+            .filter(|error| error.kind() == ErrorKind::DisplayNotIdentified);
         let waiting = self.pending.is_some() && !self.can_control_display();
         let (color, message) = match &self.playback_status {
             PlaybackStatus::Working(_, _) => (ACCENT, "Processing media".into()),
@@ -259,7 +259,7 @@ impl Desktop {
         paint_label(ui, line, &message, 13.0);
         let mut tooltip = match (&self.playback_status, usb_error) {
             (PlaybackStatus::Working(detail, _), _) => detail.clone(),
-            (_, Some(error)) => error.clone(),
+            (_, Some(error)) => error.to_string(),
             (PlaybackStatus::Failed(detail) | PlaybackStatus::Recovering(detail), _) => {
                 detail.clone()
             }

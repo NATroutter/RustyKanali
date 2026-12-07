@@ -1,5 +1,21 @@
 use super::*;
 
+fn models(ids: &[&str]) -> Vec<&'static Model> {
+    ids.iter()
+        .map(|id| windows::model(id).expect("a supported product ID"))
+        .collect()
+}
+
+fn status(product_id: &str, brightness: u8) -> DisplayStatus {
+    DisplayStatus {
+        product_id: product_id.into(),
+        brightness,
+        firmware: "firmware".into(),
+        app: "app".into(),
+        media: Vec::new(),
+    }
+}
+
 #[test]
 fn about_opens_from_the_bottom_of_the_sidebar_and_links_to_github() {
     let ctx = egui::Context::default();
@@ -131,7 +147,7 @@ fn display_descriptor_failure_is_shown_in_settings_and_the_top_bar() {
     let mut desktop = Desktop::with_context(&ctx);
     desktop.page = Page::Settings;
     desktop.service = ServiceState::Running;
-    desktop.devices = Err(windows::DESCRIPTOR_FAILURE.into());
+    desktop.devices = Err(windows::display_not_identified());
     assert!(!desktop.can_control_display());
 
     let output = ctx.run(
@@ -150,7 +166,8 @@ fn display_descriptor_failure_is_shown_in_settings_and_the_top_bar() {
         )
     };
     assert!(has_text("Display USB error"));
-    assert!(has_text(windows::DESCRIPTOR_FAILURE));
+    let not_identified = windows::display_not_identified();
+    assert!(has_text(not_identified.message()));
     assert!(!has_text("No supported TRYX display connected"));
 }
 
@@ -304,7 +321,7 @@ fn split_edits_apply_automatically_once_both_sides_are_selected() {
 fn settings_show_display_selection_only_for_multiple_verified_displays() {
     let ctx = egui::Context::default();
     let mut desktop = Desktop::with_context(&ctx);
-    desktop.devices = Ok(vec![("1021", "PANORAMA SE"), ("2011", "TURRIS 620")]);
+    desktop.devices = Ok(models(&["1021", "2011"]));
     let render = |desktop: &mut Desktop| {
         ctx.run(
             egui::RawInput {
@@ -397,12 +414,12 @@ fn service_controls_follow_installation_and_running_state() {
 fn verified_usb_identity_sets_playback_format_when_candidates_disagree() {
     let ctx = egui::Context::default();
     let mut desktop = Desktop::with_context(&ctx);
-    desktop.devices = Ok(vec![("1021", "PANORAMA SE"), ("1051", "HOLO 360")]);
+    desktop.devices = Ok(models(&["1021", "1051"]));
     desktop.service = ServiceState::Absent;
     desktop.split = true;
     assert!(desktop.can_control_display());
     assert!(desktop.connected_format().is_none());
-    desktop.update_display_details("70\tfirmware\tapp\t\t\t1051");
+    desktop.update_display_details(status("1051", 70));
     assert_eq!(desktop.playback_format(), Format::Holo);
     assert_eq!(desktop.brightness, Some(70));
     assert!(!desktop.split);
@@ -412,13 +429,13 @@ fn verified_usb_identity_sets_playback_format_when_candidates_disagree() {
 fn split_controls_follow_the_connected_display_model() {
     let ctx = egui::Context::default();
     let mut desktop = Desktop::with_context(&ctx);
-    for (id, name, split) in [
-        ("1011", "PANORAMA", true),
-        ("1041", "STAGE ARGB 360", true),
-        ("1051", "HOLO 360", false),
-        ("2011", "TURRIS 620", false),
+    for (id, split) in [
+        ("1011", true),
+        ("1041", true),
+        ("1051", false),
+        ("2011", false),
     ] {
-        desktop.devices = Ok(vec![(id, name)]);
+        desktop.devices = Ok(models(&[id]));
         desktop.service = ServiceState::Absent;
         desktop.split = true;
         assert!(desktop.can_control_display());
@@ -435,8 +452,8 @@ fn split_controls_follow_the_connected_display_model() {
         let split_button = output.shapes.iter().any(|shape| {
             matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Split screen")
         });
-        assert_eq!(split_button, split, "{name}");
-        assert_eq!(desktop.split, split, "{name}");
+        assert_eq!(split_button, split, "{id}");
+        assert_eq!(desktop.split, split, "{id}");
     }
 }
 
@@ -475,7 +492,7 @@ fn media_waits_for_the_display_and_applies_only_the_latest_selection() {
     let ctx = egui::Context::default();
     let mut desktop = Desktop::with_context(&ctx);
     desktop.service = ServiceState::Running;
-    desktop.devices = Err(windows::DESCRIPTOR_FAILURE.into());
+    desktop.devices = Err(windows::display_not_identified());
     let (worker, requests) = mpsc::channel();
     desktop.worker = worker;
 
@@ -491,7 +508,7 @@ fn media_waits_for_the_display_and_applies_only_the_latest_selection() {
         assert!(!desktop.work_busy);
     }
 
-    desktop.devices = Ok(vec![("1021", "PANORAMA SE")]);
+    desktop.devices = Ok(models(&["1021"]));
     desktop.dispatch();
     let Ok(Work::Apply(layout)) = requests.try_recv() else {
         panic!("the queued selection should apply when the display returns");
@@ -505,36 +522,29 @@ fn display_status_retries_after_a_usb_timeout() {
     let ctx = egui::Context::default();
     let mut desktop = Desktop::with_context(&ctx);
     desktop.service = ServiceState::Running;
-    desktop.devices = Ok(vec![("1021", "PANORAMA SE")]);
+    desktop.devices = Ok(models(&["1021"]));
     let (worker, requests) = mpsc::channel();
     desktop.worker = worker;
 
-    desktop.event(Event::DisplayDone(
-        None,
-        Err(format!(
-            "Could not verify TRYX USB ID 391A:1021: WriteFile completion failed: {}",
-            windows::usbprint::TRANSFER_TIMEOUT
-        )),
-    ));
+    desktop.event(Event::DisplayRead(Err(Error::new(
+        ErrorKind::TimedOut,
+        "Could not verify TRYX USB ID 391A:1021. USB transfer timed out.",
+    ))));
     desktop.dispatch();
     assert!(requests.try_recv().is_err());
     assert!(desktop.display_retry.is_some());
 
     desktop.display_retry = Some(Instant::now());
     desktop.dispatch();
-    assert!(matches!(requests.try_recv(), Ok(Work::Display(None))));
-    desktop.event(Event::DisplayDone(
-        None,
-        Ok("70\tfirmware\tapp\t\t\t1021".into()),
-    ));
+    assert!(matches!(requests.try_recv(), Ok(Work::ReadDisplay)));
+    desktop.event(Event::DisplayRead(Ok(status("1021", 70))));
     assert!(desktop.display_error.is_none());
     assert!(desktop.display_retry.is_none());
     assert_eq!(desktop.brightness, Some(70));
 
-    desktop.event(Event::DisplayDone(
-        None,
-        Err("The reported TRYX product does not match this USB ID.".into()),
-    ));
+    desktop.event(Event::DisplayRead(Err(
+        "The reported TRYX product does not match this USB ID.".into(),
+    )));
     assert!(desktop.display_retry.is_none());
 }
 
@@ -543,21 +553,23 @@ fn standalone_lost_keepalive_is_reported_and_worker_failure_is_retried_once() {
     let ctx = egui::Context::default();
     let mut desktop = Desktop::with_context(&ctx);
     desktop.service = ServiceState::Absent;
-    desktop.devices = Ok(vec![("1021", "PANORAMA SE")]);
-    desktop.event(Event::StandaloneLink(Ok(true)));
+    desktop.devices = Ok(models(&["1021"]));
+    desktop.event(Event::StandaloneLink(Link::Ready));
     assert!(matches!(desktop.playback_status, PlaybackStatus::Playing));
-    desktop.event(Event::StandaloneLink(Err("USB ping failed".into())));
+    desktop.event(Event::StandaloneLink(Link::Retrying(
+        "USB ping failed".into(),
+    )));
     assert!(
         matches!(desktop.playback_status, PlaybackStatus::Recovering(ref error) if error == "USB ping failed")
     );
 
-    desktop.event(Event::StandaloneExited(true));
+    desktop.event(Event::StandaloneExited { unexpected: true });
     assert!(desktop.read_display);
     assert!(!desktop.standalone_retry);
     desktop.read_display = false;
-    desktop.event(Event::StandaloneLink(Ok(true)));
+    desktop.event(Event::StandaloneLink(Link::Ready));
     assert!(matches!(desktop.playback_status, PlaybackStatus::Playing));
-    desktop.event(Event::StandaloneExited(true));
+    desktop.event(Event::StandaloneExited { unexpected: true });
     assert!(!desktop.read_display);
     assert!(matches!(desktop.playback_status, PlaybackStatus::Failed(_)));
 }
@@ -869,7 +881,7 @@ fn vertical_scrollbar_stays_at_the_edge_of_the_content_pane() {
     let ctx = egui::Context::default();
     let mut desktop = Desktop::with_context(&ctx);
     desktop.page = Page::Settings;
-    desktop.devices = Ok(vec![("1021", "PANORAMA SE"), ("1020", "PANORAMA")]);
+    desktop.devices = Ok(models(&["1021", "1011"]));
     ctx.style_mut(|style| style.animation_time = 0.0);
 
     let mut render = |width, height| {

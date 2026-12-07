@@ -79,7 +79,7 @@ impl Toasts {
         self.next += 1;
     }
 
-    pub fn result(&mut self, result: Result<(), String>, success: &str) {
+    pub fn result(&mut self, result: Result<(), impl Into<String>>, success: &str) {
         match result {
             Ok(()) => self.push(Level::Success, success),
             Err(error) => self.push(Level::Error, error),

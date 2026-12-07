@@ -13,8 +13,8 @@ use windows_sys::Win32::Devices::Properties::{
 use windows_sys::Win32::Foundation::DEVPROPKEY;
 use windows_sys::core::w;
 
-pub const DESCRIPTOR_FAILURE: &str = "Windows could not identify a USB device on a port previously used by a TRYX display (Code 43).";
-
+/// Whether Windows failed to identify a device (Code 43, descriptor failure)
+/// on a USB port where a supported TRYX display was last seen.
 pub(super) fn descriptor_failed_on_display_port() -> bool {
     let failed_ports: Vec<_> = usb_instances(CM_GETIDLIST_FILTER_PRESENT)
         .iter()

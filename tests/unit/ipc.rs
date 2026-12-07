@@ -1,0 +1,122 @@
+use super::*;
+use crate::playback::media::Target;
+
+const KEY: &str = r"\\?\usb#vid_391a&pid_1021#display";
+
+fn round_trip_request(request: &Request) -> Request {
+    let mut bytes = Vec::new();
+    request.write_to(&mut bytes).unwrap();
+    let mut input = bytes.as_slice();
+    let decoded = Request::read_from(&mut input).unwrap().unwrap();
+    assert!(input.is_empty(), "{} left bytes behind", request.name());
+    decoded
+}
+
+fn round_trip_message(message: Message) {
+    let mut bytes = Vec::new();
+    message.write_to(&mut bytes).unwrap();
+    let mut input = bytes.as_slice();
+    assert_eq!(Message::read_from(&mut input).unwrap(), Some(message));
+    assert!(input.is_empty());
+}
+
+#[test]
+fn simple_requests_round_trip() {
+    for request in [
+        Request::Stop,
+        Request::Restore,
+        Request::ReadDisplay,
+        Request::SetBrightness(65),
+        Request::ListDisplays,
+        Request::SelectDisplay(KEY.into()),
+        Request::BuildId,
+    ] {
+        let decoded = round_trip_request(&request);
+        assert_eq!(decoded.name(), request.name());
+        match (&request, &decoded) {
+            (Request::SetBrightness(a), Request::SetBrightness(b)) => assert_eq!(a, b),
+            (Request::SelectDisplay(a), Request::SelectDisplay(b)) => assert_eq!(a, b),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn media_requests_carry_the_layout_and_keep_flag() {
+    let media = Prepared::new(0, Target::FULL, vec![0, 0, 0, 1, 0x65, 0x88]).unwrap();
+    let decoded = round_trip_request(&Request::Apply {
+        layout: std::sync::Arc::new(Layout::Full(media)),
+        keep: true,
+    });
+    let Request::Apply { layout, keep } = decoded else {
+        panic!("expected an Apply request");
+    };
+    assert!(keep);
+    assert_eq!(layout.wire_len(), 21 + 6);
+}
+
+#[test]
+fn malformed_requests_are_rejected() {
+    let reject = |bytes: &[u8]| Request::read_from(bytes).is_err();
+    assert!(reject(&[request_tag::SET_BRIGHTNESS, 1, 0, 0, 0, 101]));
+    assert!(reject(&[request_tag::STOP, 1, 0, 0, 0, 0]));
+    assert!(reject(&[99, 0, 0, 0, 0]));
+    let mut select = vec![request_tag::SELECT_DISPLAY, 7, 0, 0, 0];
+    select.extend(b"C:\\a.exe");
+    assert!(reject(&select));
+    assert!(reject(&[request_tag::STOP, 0, 0]));
+    assert!(Request::read_from([].as_slice()).unwrap().is_none());
+}
+
+#[test]
+fn every_reply_and_link_message_round_trips() {
+    round_trip_message(Message::Reply(Ok(Response::Done)));
+    round_trip_message(Message::Reply(Ok(Response::Brightness(40))));
+    round_trip_message(Message::Reply(Ok(Response::Build(
+        "RustyKanali 0.1.0 1".into(),
+    ))));
+    round_trip_message(Message::Reply(Ok(Response::Display(DisplayStatus {
+        product_id: "1021".into(),
+        brightness: 80,
+        firmware: "1.2\tbeta".into(),
+        app: String::new(),
+        media: vec!["left.h264".into(), "right.h264".into()],
+    }))));
+    round_trip_message(Message::Reply(Ok(Response::Displays(DisplayList {
+        selected: Some(KEY.into()),
+        active: None,
+        verified: vec![VerifiedDisplay {
+            id: "1021".into(),
+            key: KEY.into(),
+        }],
+    }))));
+    round_trip_message(Message::Reply(Err(Error::new(
+        ErrorKind::DisplayNotIdentified,
+        "Code 43",
+    ))));
+    round_trip_message(Message::Link(Link::Ready));
+    round_trip_message(Message::Link(Link::Idle));
+    round_trip_message(Message::Link(Link::Retrying(
+        "USB read failed.\nRetrying".into(),
+    )));
+}
+
+#[test]
+fn replies_with_unknown_displays_or_trailing_bytes_are_rejected() {
+    let mut bytes = Vec::new();
+    Message::Reply(Ok(Response::Display(DisplayStatus {
+        product_id: "9999".into(),
+        ..DisplayStatus::default()
+    })))
+    .write_to(&mut bytes)
+    .unwrap();
+    assert!(Message::read_from(bytes.as_slice()).is_err());
+
+    let mut bytes = Vec::new();
+    Message::Reply(Ok(Response::Brightness(10)))
+        .write_to(&mut bytes)
+        .unwrap();
+    bytes[1] = 2;
+    bytes.push(0);
+    assert!(Message::read_from(bytes.as_slice()).is_err());
+}

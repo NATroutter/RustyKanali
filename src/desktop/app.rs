@@ -6,16 +6,22 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Frame, Label, ProgressBar, RichText, TextureHandle};
 use egui::vec2;
 
+use crate::error::{Error, ErrorKind};
+use crate::playback::media::DisplayStatus;
 use crate::playback::{
     ffmpeg::{self, DownloadProgress},
     media::{Format, Layout, Target},
     render,
 };
+use crate::windows::service::ServiceChange;
+use crate::windows::service::ipc::Link;
+use crate::windows::service::scm::{self, State};
+use crate::windows::usbprint::DisplayList;
+use crate::windows::{DisplayInterface, Model};
 use crate::{settings, windows};
-use windows::service::{self, ServiceChange};
 
 use super::process_job::ProcessJob;
-use super::tasks::{self, Choice, DisplayList, Event, Events, Work};
+use super::tasks::{self, Choice, Event, Events, Work};
 use super::toasts::{Level, Toasts};
 use super::{
     cache::{self, Recent},
@@ -28,6 +34,9 @@ use view::{
     ACCENT, AMBER, BORDER, CarouselMotion, GREEN, INSET, MUTED, RecentTile, SURFACE,
     load_thumbnail, primary, show_progress, status_dot, toggle_switch,
 };
+
+/// Wait before reading a display again after it did not answer in time.
+const DISPLAY_READ_RETRY: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -124,8 +133,10 @@ pub struct Desktop {
     _child_processes: Arc<ProcessJob>,
     events: Events,
     inbox: Receiver<Event>,
-    devices: Result<Vec<(&'static str, &'static str)>, String>,
-    device_topology: Result<Vec<windows::DetectedDisplay>, String>,
+    /// Models of the connected displays, one entry per USB interface.
+    devices: Result<Vec<&'static Model>, Error>,
+    /// The connected interfaces, kept to notice when they change.
+    device_topology: Result<Vec<DisplayInterface>, Error>,
     display_generation: u64,
     display_list: DisplayList,
     list_requested: bool,
@@ -260,17 +271,17 @@ impl Desktop {
 
     fn refresh(&mut self) {
         let topology = windows::detected_displays();
-        let service = match service::service_state() {
+        let service = match scm::state() {
             Ok(None) => ServiceState::Absent,
-            Ok(Some((2, _))) => ServiceState::Starting,
-            Ok(Some((3, _))) => ServiceState::Stopping,
-            Ok(Some((4, _))) => ServiceState::Running,
-            Ok(Some(_)) => ServiceState::Stopped,
+            Ok(Some(State::Starting)) => ServiceState::Starting,
+            Ok(Some(State::Stopping)) => ServiceState::Stopping,
+            Ok(Some(State::Running { .. })) => ServiceState::Running,
+            Ok(Some(State::Stopped | State::Other)) => ServiceState::Stopped,
             Err(_) => ServiceState::Unavailable,
         };
         self.service_autostart = service
             .installed()
-            .then(service::automatic_startup)
+            .then(scm::automatic_startup)
             .and_then(Result::ok);
         if topology != self.device_topology || service != self.service {
             self.standalone_retry = true;
@@ -282,7 +293,7 @@ impl Desktop {
             self.brightness_write = None;
             self.devices = topology
                 .as_ref()
-                .map(|devices| devices.iter().map(|(id, model, _)| (*id, *model)).collect())
+                .map(|displays| displays.iter().map(|display| display.model).collect())
                 .map_err(Clone::clone);
             self.device_topology = topology;
             self.display_generation = self.display_generation.wrapping_add(1);
@@ -327,12 +338,7 @@ impl Desktop {
         if let Some(display) = &self.display_details {
             return windows::device_format(&display.usb_id);
         }
-        let mut formats = self
-            .devices
-            .as_ref()
-            .ok()?
-            .iter()
-            .filter_map(|(id, _)| windows::device_format(id));
+        let mut formats = self.devices.as_ref().ok()?.iter().map(|model| model.format);
         let first = formats.next()?;
         formats.all(|format| format == first).then_some(first)
     }
@@ -406,6 +412,7 @@ impl Desktop {
                             self.brightness.is_none() && self.can_control_display();
                     }
                     Err(error) => {
+                        let error = String::from(error);
                         self.playback_status = PlaybackStatus::Failed(error.clone());
                         self.toasts.push(Level::Error, error);
                     }
@@ -419,7 +426,7 @@ impl Desktop {
                     .all(|item| item.recent().target.format == self.playback_format())
                 {
                     self.pending.get_or_insert(*layout);
-                    self.playback_status = PlaybackStatus::Recovering(error);
+                    self.playback_status = PlaybackStatus::Recovering(error.into());
                 }
             }
             Event::StandaloneLink(link) => {
@@ -430,13 +437,13 @@ impl Desktop {
                     )
                 {
                     self.playback_status = match link {
-                        Ok(true) => PlaybackStatus::Playing,
-                        Ok(false) => PlaybackStatus::Idle,
-                        Err(error) => PlaybackStatus::Recovering(error),
+                        Link::Ready => PlaybackStatus::Playing,
+                        Link::Idle => PlaybackStatus::Idle,
+                        Link::Retrying(error) => PlaybackStatus::Recovering(error),
                     };
                 }
             }
-            Event::StandaloneExited(unexpected) => {
+            Event::StandaloneExited { unexpected } => {
                 if self.service == ServiceState::Absent
                     && matches!(
                         self.playback_status,
@@ -456,31 +463,38 @@ impl Desktop {
                     };
                 }
             }
-            Event::DisplayDone(level, result) => {
+            Event::DisplayRead(result) => {
                 self.work_busy = false;
                 if !self.can_control_display() {
                     return;
                 }
                 match result {
-                    Ok(result) if level.is_none() => self.update_display_details(&result),
-                    Ok(result) => {
-                        self.brightness_confirmed = result.parse().ok();
+                    Ok(status) => self.update_display_details(status),
+                    Err(error) => {
+                        // A busy display often answers the next read.
+                        if error.kind() == ErrorKind::TimedOut {
+                            self.display_retry = Some(Instant::now() + DISPLAY_READ_RETRY);
+                        }
+                        self.display_failed(error);
+                    }
+                }
+            }
+            Event::BrightnessSet(result) => {
+                self.work_busy = false;
+                if !self.can_control_display() {
+                    return;
+                }
+                match result {
+                    Ok(level) => {
+                        self.brightness_confirmed = Some(level);
                         if self.brightness_write.is_none() {
-                            self.brightness = self.brightness_confirmed;
+                            self.brightness = Some(level);
                         }
                         self.display_error = None;
                     }
                     Err(error) => {
-                        if self.brightness_write.is_none() {
-                            self.brightness = self.brightness_confirmed;
-                        }
-                        if level.is_some() {
-                            self.toasts.push(Level::Error, error.clone());
-                        }
-                        if level.is_none() && error.ends_with(windows::usbprint::TRANSFER_TIMEOUT) {
-                            self.display_retry = Some(Instant::now() + Duration::from_secs(5));
-                        }
-                        self.display_error = Some(error);
+                        self.toasts.push(Level::Error, error.message());
+                        self.display_failed(error);
                     }
                 }
             }
@@ -498,7 +512,7 @@ impl Desktop {
                     }
                     Err(error) => {
                         self.display_list = DisplayList::default();
-                        self.display_error = Some(error);
+                        self.display_error = Some(error.into());
                     }
                 }
             }
@@ -532,7 +546,7 @@ impl Desktop {
                         Level::Success,
                         format!("Shortcut created in {}.", path.display()),
                     ),
-                    Err(error) if error == "Shortcut creation canceled." => {
+                    Err(error) if error.kind() == ErrorKind::Canceled => {
                         self.toasts.push(Level::Info, error)
                     }
                     Err(error) => self.toasts.push(Level::Error, error),
@@ -572,8 +586,10 @@ impl Desktop {
                 self.service_busy = false;
                 self.refresh();
                 self.read_display |= self.can_control_display();
-                if matches!(&result, Err(error) if error == "Service change canceled.") {
-                    self.toasts.push(Level::Warning, "Service change canceled.");
+                if let Err(error) = &result
+                    && error.kind() == ErrorKind::Canceled
+                {
+                    self.toasts.push(Level::Warning, error.message());
                 } else {
                     if change == ServiceChange::Stop && result.is_ok() {
                         self.playback_status = PlaybackStatus::Idle;
@@ -601,42 +617,42 @@ impl Desktop {
         }
     }
 
-    fn update_display_details(&mut self, result: &str) {
-        let mut fields = result.split('\t');
-        let Some(brightness) = fields.next().and_then(|value| value.parse::<u8>().ok()) else {
+    fn display_failed(&mut self, error: Error) {
+        if self.brightness_write.is_none() {
+            self.brightness = self.brightness_confirmed;
+        }
+        self.display_error = Some(error.into());
+    }
+
+    fn update_display_details(&mut self, status: DisplayStatus) {
+        let Some(model) = windows::model(&status.product_id) else {
             self.display_error =
-                Some("The display returned unreadable brightness information.".into());
-            return;
-        };
-        let firmware = fields.next().unwrap_or("");
-        let app = fields.next().unwrap_or("");
-        let first = fields.next();
-        let second = fields.next();
-        let Some(usb_id) = fields.next() else { return };
-        let Some(format) = windows::device_format(usb_id) else {
-            self.display_error =
-                Some("The playback worker returned an unrecognized USB identity.".into());
+                Some("The playback host returned an unrecognized USB identity.".into());
             return;
         };
         if !self
             .devices
             .as_ref()
-            .is_ok_and(|devices| devices.iter().any(|(id, _)| *id == usb_id))
+            .is_ok_and(|devices| devices.contains(&model))
         {
-            // The USB device changed while the worker was checking it.
+            // The USB device changed while the host was reading it.
             return;
         }
+        let format = model.format;
         self.set_display_format(format);
-        self.brightness_confirmed = Some(brightness);
+        self.brightness_confirmed = Some(status.brightness);
         if self.brightness_write.is_none() {
-            self.brightness = Some(brightness);
+            self.brightness = Some(status.brightness);
         }
         self.display_details = Some(DisplayDetails {
-            usb_id: usb_id.into(),
-            firmware: firmware.into(),
-            app: app.into(),
+            usb_id: model.product_id.into(),
+            firmware: status.firmware,
+            app: status.app,
         });
         self.display_error = None;
+        let mut media = status.media.iter().map(String::as_str);
+        let first = media.next();
+        let second = media.next();
         let from_device = |name: &str| {
             let id = name.strip_prefix("RustyKanali-")?.split('.').next()?;
             let id = u128::from_str_radix(id, 16).ok()?;
@@ -699,9 +715,9 @@ impl Desktop {
                 return;
             }
             self.brightness_write = None;
-            Work::Display(Some(level))
+            Work::SetBrightness(level)
         } else if std::mem::take(&mut self.read_display) {
-            Work::Display(None)
+            Work::ReadDisplay
         } else if std::mem::take(&mut self.list_requested) {
             Work::ListDisplays(self.display_generation)
         } else if self.can_control_display()
@@ -709,11 +725,11 @@ impl Desktop {
                 .display_retry
                 .is_some_and(|retry| Instant::now() >= retry)
         {
-            Work::Display(None)
+            Work::ReadDisplay
         } else {
             return;
         };
-        if matches!(work, Work::Display(None)) {
+        if matches!(work, Work::ReadDisplay) {
             self.display_retry = None;
         }
         self.work_busy = self.worker.send(work).is_ok();
@@ -957,52 +973,52 @@ impl Desktop {
                 return;
             }
             Err(error) => {
-                status_dot(ui, AMBER, error);
+                status_dot(ui, AMBER, error.message());
                 return;
             }
         };
         self.display_selector(ui);
         let Ok(devices) = &self.devices else { return };
-        for (index, (id, model)) in devices.iter().enumerate() {
+        for (index, model) in devices.iter().enumerate() {
             ui.separator();
             let verified = self.display_details.as_ref().filter(|display| {
-                display.usb_id == *id
+                display.usb_id == model.product_id
                     && devices
                         .iter()
-                        .filter(|(candidate, _)| candidate == id)
+                        .filter(|candidate| candidate.product_id == model.product_id)
                         .count()
                         == 1
             });
+            let name = model.name;
             if verified.is_some() {
-                status_dot(ui, GREEN, &format!("TRYX {model} verified"));
+                status_dot(ui, GREEN, &format!("TRYX {name} verified"));
             } else {
-                status_dot(ui, MUTED, &format!("{model} USB ID detected"));
+                status_dot(ui, MUTED, &format!("{name} USB ID detected"));
             }
             egui::Grid::new(("display-device", index))
                 .min_row_height(20.0)
                 .spacing(vec2(24.0, 6.0))
                 .show(ui, |ui| {
-                    detail(ui, "USB ID", &format!("391A:{}", id.to_ascii_uppercase()));
+                    let usb_id = model.product_id.to_ascii_uppercase();
+                    detail(ui, "USB ID", &format!("391A:{usb_id}"));
                     detail(ui, "Connection", "USB printer interface");
-                    if let Some(format) = windows::device_format(id) {
-                        let (width, height) = format.dimensions();
-                        detail(ui, "Resolution", &format!("{width} × {height}"));
-                        detail(
-                            ui,
-                            "Playback layouts",
-                            if format.supports_split() {
-                                "Full screen and split screen"
-                            } else {
-                                "Full screen"
-                            },
-                        );
-                        if let Some(display) = verified {
-                            if !display.firmware.is_empty() {
-                                detail(ui, "Firmware", &display.firmware);
-                            }
-                            if !display.app.is_empty() {
-                                detail(ui, "Device app", &display.app);
-                            }
+                    let (width, height) = model.format.dimensions();
+                    detail(ui, "Resolution", &format!("{width} × {height}"));
+                    detail(
+                        ui,
+                        "Playback layouts",
+                        if model.format.supports_split() {
+                            "Full screen and split screen"
+                        } else {
+                            "Full screen"
+                        },
+                    );
+                    if let Some(display) = verified {
+                        if !display.firmware.is_empty() {
+                            detail(ui, "Firmware", &display.firmware);
+                        }
+                        if !display.app.is_empty() {
+                            detail(ui, "Device app", &display.app);
                         }
                     }
                 });
@@ -1126,10 +1142,10 @@ impl Desktop {
             {
                 self.encoder_job = Some(EncoderJob::Downloading(None));
                 self.events.work(move |events| {
-                    let result = ffmpeg::download(folder, |progress| {
+                    let result = ffmpeg::download(&folder, |progress| {
                         events.send(Event::DownloadProgress(progress))
                     })
-                    .and_then(|exe| settings::set_ffmpeg(&exe).map_err(|error| error.to_string()));
+                    .and_then(|executable| Ok(settings::set_ffmpeg(&executable)?));
                     events.send(Event::DownloadDone(result));
                 });
             }
@@ -1207,7 +1223,7 @@ impl Desktop {
         self.update_busy = true;
         self.next_update = Instant::now() + Duration::from_secs(12 * 60 * 60);
         self.events.work(move |events| {
-            let result = tasks::check_for_update(&events);
+            let result = tasks::check_for_update();
             events.send(Event::UpdateChecked { manual, result });
         });
     }

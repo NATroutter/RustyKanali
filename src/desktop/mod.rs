@@ -5,7 +5,7 @@ mod process_job;
 mod tasks;
 mod toasts;
 
-use std::io::{Read, Write};
+use std::io;
 use std::process::ExitCode;
 use std::sync::mpsc;
 
@@ -15,8 +15,9 @@ use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{ICON_BIG, LoadIconW, SendMessageW, WM_SETICON};
 
-use crate::playback::media::Layout;
-use crate::windows::{service, usbprint::PlaybackStop};
+use crate::windows::service::ipc::{Message, Request};
+use crate::windows::service::playback::{self, Host, Job};
+use crate::windows::usbprint::PlaybackStop;
 
 pub fn run() -> ExitCode {
     let mut attached = [0; 2];
@@ -43,17 +44,22 @@ pub fn run() -> ExitCode {
         viewport,
         ..Default::default()
     };
-    crate::report_media(
-        eframe::run_native(
-            "RustyKanali",
-            options,
-            Box::new(|cc| {
-                set_taskbar_icon(cc);
-                Ok(Box::new(app::Desktop::new(cc)))
-            }),
-        )
-        .map_err(|error| error.to_string()),
-    )
+    let result = eframe::run_native(
+        "RustyKanali",
+        options,
+        Box::new(|cc| {
+            set_taskbar_icon(cc);
+            Ok(Box::new(app::Desktop::new(cc)))
+        }),
+    );
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            log::error!("The window could not open. {error}");
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn set_taskbar_icon(context: &eframe::CreationContext<'_>) {
@@ -80,60 +86,51 @@ fn set_taskbar_icon(context: &eframe::CreationContext<'_>) {
     }
 }
 
-pub fn notice(message: std::fmt::Arguments<'_>) {
-    let _ = writeln!(std::io::stdout().lock(), "{message}");
+/// Sends one message to the desktop that started this worker. Standard
+/// output carries only messages. Diagnostics go to the log file.
+fn send_to_desktop(message: &Message) {
+    if let Err(error) = message.write_to(io::stdout().lock()) {
+        log::warn!("Could not send a message to the desktop. {error}");
+    }
 }
 
+/// The desktop's own playback process, used while the Windows service is
+/// not installed. It reads requests from standard input until the desktop
+/// closes it, and holds the display like the service does.
 pub fn play_worker() -> ExitCode {
     let stop = match PlaybackStop::take_over() {
         Ok(stop) => stop,
         Err(error) => {
-            worker_reply(Err(error));
+            send_to_desktop(&Message::Reply(Err(error)));
             return ExitCode::FAILURE;
         }
     };
-    let (send, receive) = mpsc::sync_channel(1);
+    let (jobs, receive) = mpsc::sync_channel::<Job>(1);
     std::thread::spawn(move || {
-        let mut input = std::io::stdin().lock();
-        let mut header = [0; 5];
-        while input.read_exact(&mut header).is_ok() {
-            let size = u32::from_le_bytes(header[1..].try_into().unwrap()) as usize;
-            let action = match (header[0], size) {
-                (3, 0) => Ok(service::Action::Display(None)),
-                (4, level @ 0..=100) => Ok(service::Action::Display(Some(level as u8))),
-                (5, 0) => Ok(service::Action::ListDisplays),
-                (6, size) => {
-                    service::read_display_key(&mut input, size).map(service::Action::SelectDisplay)
-                }
-                (count, _) => Layout::read_wire(&mut input, count, size)
-                    .map(|layout| service::Action::Apply(layout, true)),
-            };
-            match action {
-                Ok(action) => {
-                    let (reply, result) = mpsc::sync_channel(1);
-                    if send.send((action, reply)).is_err() {
-                        break;
-                    }
-                    let Ok(result) = result.recv() else { break };
-                    worker_reply(result);
-                }
+        let mut input = io::stdin().lock();
+        loop {
+            let request = match Request::read_from(&mut input) {
+                Ok(Some(request)) => request,
+                Ok(None) => break,
                 Err(error) => {
-                    worker_reply(Err(error));
+                    log::error!("The desktop sent an invalid request. {error}");
+                    send_to_desktop(&Message::Reply(Err(error)));
                     break;
                 }
+            };
+            let (reply, result) = mpsc::sync_channel(1);
+            if jobs.send((request, reply)).is_err() {
+                break;
             }
+            let Ok(result) = result.recv() else { break };
+            send_to_desktop(&Message::Reply(result));
         }
     });
-    service::playback(receive, false, false, || stop.requested());
+    playback::run(
+        receive,
+        Host::Standalone,
+        || stop.requested(),
+        |link| send_to_desktop(&Message::Link(link.clone())),
+    );
     ExitCode::SUCCESS
-}
-
-fn worker_reply(result: Result<String, String>) {
-    match result {
-        Ok(result) => notice(format_args!("desktop-result OK {result}")),
-        Err(error) => notice(format_args!(
-            "desktop-result {}",
-            error.replace(['\n', '\r'], " ")
-        )),
-    }
 }
