@@ -8,11 +8,11 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::time::Duration;
 
 use super::ipc::{Link, Request, Response};
+use crate::device::{self, Session};
 use crate::error::{Context, Result};
 use crate::playback::media::{self, Layout, Prepared};
 use crate::settings;
-use crate::windows::usbprint::{self, Session};
-use crate::windows::{self, watchdog};
+use crate::watchdog;
 
 /// A request and the channel for its reply.
 pub type Job = (Request, SyncSender<Result<Response>>);
@@ -214,7 +214,7 @@ impl<L: Fn(&Link)> Playback<L> {
         let active = self.session.as_ref().map(|session| session.key.clone());
         let list = move || {
             let result = watchdog::deadline(DISCOVERY_DEADLINE, || {
-                usbprint::list_verified(active.as_deref(), selected.as_deref())
+                device::list_verified(active.as_deref(), selected.as_deref())
             });
             let _ = reply.send(result.map(Response::Displays));
         };
@@ -251,7 +251,7 @@ impl<L: Fn(&Link)> Playback<L> {
     fn restore(&mut self) -> Result<()> {
         self.resume = true;
         self.save_resume(true)?;
-        if self.session.is_none() && windows::count_display_interfaces()? == 0 {
+        if self.session.is_none() && device::count_display_interfaces()? == 0 {
             // The restore stays pending until a display connects.
             return Ok(());
         }
@@ -275,7 +275,7 @@ impl<L: Fn(&Link)> Playback<L> {
     fn try_resume(&mut self) {
         if !self.resume
             || self.session.is_some()
-            || !windows::count_display_interfaces().is_ok_and(|count| count > 0)
+            || !device::count_display_interfaces().is_ok_and(|count| count > 0)
         {
             return;
         }

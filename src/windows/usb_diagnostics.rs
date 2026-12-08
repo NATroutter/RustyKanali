@@ -15,7 +15,7 @@ use windows_sys::core::w;
 
 /// Whether Windows failed to identify a device (Code 43, descriptor failure)
 /// on a USB port where a supported TRYX display was last seen.
-pub(super) fn descriptor_failed_on_display_port() -> bool {
+pub(crate) fn descriptor_failed_on_display_port() -> bool {
     let failed_ports: Vec<_> = usb_instances(CM_GETIDLIST_FILTER_PRESENT)
         .iter()
         .filter(|id| id.starts_with(r"USB\VID_0000&"))
@@ -34,7 +34,7 @@ pub(super) fn descriptor_failed_on_display_port() -> bool {
                 .strip_prefix(r"USB\VID_391A&PID_")?
                 .split(['&', '\\'])
                 .next()?;
-            super::device_model(product)?;
+            crate::device::device_model(product)?;
             // A present TRYX device never identifies an unknown device on another port.
             if device_node(id, CM_LOCATE_DEVNODE_NORMAL).is_some() {
                 return None;

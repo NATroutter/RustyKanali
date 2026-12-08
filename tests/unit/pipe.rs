@@ -1,12 +1,12 @@
 use super::*;
-use crate::windows::usbprint::{DisplayList, VerifiedDisplay};
+use crate::device::{DisplayList, VerifiedDisplay};
 
 /// Smoke test against the installed service: `cargo test -- --ignored
 /// the_installed_service`. It only reads, so playback continues.
 #[test]
 #[ignore = "needs the installed service and a connected display"]
 fn the_installed_service_reports_its_display() {
-    let pid = crate::windows::service::running_pid()
+    let pid = crate::service::running_pid()
         .unwrap()
         .expect("the service is running");
     let status = call(pid, &Request::ReadDisplay)

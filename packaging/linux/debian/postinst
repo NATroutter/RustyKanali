@@ -1,0 +1,24 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "configure" ]; then
+    # The service account owns the service settings and may use the displays.
+    if command -v systemd-sysusers >/dev/null 2>&1; then
+        systemd-sysusers rustykanali.conf
+    elif ! getent passwd rustykanali >/dev/null; then
+        adduser --system --group --home /var/lib/rustykanali --no-create-home rustykanali
+    fi
+    if command -v udevadm >/dev/null 2>&1; then
+        udevadm control --reload-rules || true
+        udevadm trigger --action=change --subsystem-match=usb --attr-match=idVendor=391a || true
+    fi
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || true
+        # An upgrade restarts a running service with the new executable.
+        if [ -n "$2" ]; then
+            systemctl try-restart rustykanali.service || true
+        fi
+    fi
+fi
+
+exit 0

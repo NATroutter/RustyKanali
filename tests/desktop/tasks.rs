@@ -24,6 +24,7 @@ fn update_checks_offer_only_a_newer_stable_version() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn elevated_shortcut_arguments_keep_spaces_unicode_and_a_trailing_separator() {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::Path};

@@ -1,11 +1,9 @@
 use std::io::{self, BufRead, BufReader};
-use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-
 use super::media::{MAX_MEDIA_STREAM, Prepared, Target};
+use crate::process::CommandExt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Crop {
@@ -64,6 +62,34 @@ impl Framing {
 pub struct Preview {
     pub image: image::RgbaImage,
     pub duration: Option<f64>,
+    /// A video or GIF, which can be trimmed.
+    pub animated: bool,
+}
+
+/// The part of the media to encode, in seconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Clip {
+    pub start: f64,
+    /// Where encoding stops. `None` encodes to the end.
+    pub end: Option<f64>,
+    /// Length of the whole media when known. Used for progress.
+    pub duration: Option<f64>,
+}
+
+impl Clip {
+    pub fn whole(duration: Option<f64>) -> Self {
+        Self {
+            start: 0.0,
+            end: None,
+            duration,
+        }
+    }
+
+    /// Length of the encoded part when known.
+    pub fn length(self) -> Option<f64> {
+        let end = self.end.or(self.duration)?;
+        (end > self.start).then_some(end - self.start)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,7 +99,12 @@ enum Kind {
     Video = 2,
 }
 
-fn input(path: &Path, image_only: bool) -> Result<(Command, Kind), String> {
+/// Seconds as FFmpeg reads them, to the millisecond.
+fn seconds(value: f64) -> String {
+    format!("{:.3}", value.max(0.0))
+}
+
+fn input(path: &Path, image_only: bool, start: f64) -> Result<(Command, Kind), String> {
     let path = std::path::absolute(path).map_err(|error| error.to_string())?;
     if !path.is_file() {
         return Err("Select an existing local media file.".into());
@@ -90,7 +121,7 @@ fn input(path: &Path, image_only: bool) -> Result<(Command, Kind), String> {
         _ => return Err("Select a PNG, JPEG, BMP, GIF, MP4, MOV, MKV, WebM or AVI file.".into()),
     };
     let mut command = Command::new(crate::settings::ffmpeg().map_err(|error| error.to_string())?);
-    command.creation_flags(CREATE_NO_WINDOW).args([
+    command.no_window().args([
         "-nostdin",
         "-hide_banner",
         "-protocol_whitelist",
@@ -114,19 +145,53 @@ fn input(path: &Path, image_only: bool) -> Result<(Command, Kind), String> {
         }
         Kind::Video => {}
     }
+    if kind != Kind::Image && start > 0.0 {
+        // Before -i, FFmpeg seeks the input instead of decoding up to start.
+        command.arg("-ss").arg(seconds(start));
+    }
     command.arg("-i").arg(path).args(["-map", "0:V:0"]);
     Ok((command, kind))
 }
 
 fn launch_error(error: std::io::Error) -> String {
-    format!("Could not run FFmpeg. Choose ffmpeg.exe in Settings. {error}")
+    format!(
+        "Could not run FFmpeg. Choose {} in Settings. {error}",
+        crate::settings::FFMPEG
+    )
 }
 
 pub fn preview(
     path: &Path,
     spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
 ) -> Result<Preview, String> {
-    let (mut command, kind) = input(path, false)?;
+    let (image, kind, diagnostics) = snapshot(path, 0.0, spawn)?;
+    let duration = if kind == Kind::Image {
+        Some(60.0)
+    } else {
+        duration(&diagnostics)
+    };
+    Ok(Preview {
+        image,
+        duration,
+        animated: kind != Kind::Image,
+    })
+}
+
+/// The frame of a video or GIF at `at` seconds, the same size as its preview.
+pub fn frame(
+    path: &Path,
+    at: f64,
+    spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
+) -> Result<image::RgbaImage, String> {
+    snapshot(path, at, spawn).map(|(image, _, _)| image)
+}
+
+fn snapshot(
+    path: &Path,
+    at: f64,
+    spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
+) -> Result<(image::RgbaImage, Kind, String), String> {
+    let (mut command, kind) = input(path, false, at)?;
     command
         .args([
             "-loglevel",
@@ -151,19 +216,17 @@ pub fn preview(
     let output = spawn(&mut command)
         .and_then(Child::wait_with_output)
         .map_err(launch_error)?;
-    let diagnostics = String::from_utf8_lossy(&output.stderr);
+    let diagnostics = String::from_utf8_lossy(&output.stderr).into_owned();
     if !output.status.success() {
         return Err(format!("Could not preview media. {}", diagnostics.trim()));
+    }
+    if output.stdout.is_empty() {
+        return Err("The media has no frame at this time.".into());
     }
     let image = image::load_from_memory_with_format(&output.stdout, image::ImageFormat::Png)
         .map_err(|error| format!("Could not read the FFmpeg preview. {error}"))?
         .into_rgba8();
-    let duration = if kind == Kind::Image {
-        Some(60.0)
-    } else {
-        duration(&diagnostics)
-    };
-    Ok(Preview { image, duration })
+    Ok((image, kind, diagnostics))
 }
 
 fn duration(log: &str) -> Option<f64> {
@@ -183,18 +246,21 @@ pub fn encode(
     image_only: bool,
     target: Target,
     framing: Framing,
-    duration: Option<f64>,
+    clip: Clip,
     spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
     mut progress: impl FnMut(f32),
 ) -> Result<Prepared, String> {
-    let (mut command, kind) = input(path, image_only)?;
+    let (mut command, kind) = input(path, image_only, clip.start)?;
     if kind == Kind::Image {
         if target.format.uses_mxhd() {
             command.args(["-frames:v", "1"]);
         } else {
             command.args(["-t", "60"]);
         }
+    } else if let Some(end) = clip.end {
+        command.arg("-t").arg(seconds(end - clip.start.max(0.0)));
     }
+    let duration = clip.length();
     let (width, height, fps) = (target.width(), target.height(), target.fps(kind as u8));
     let filter = framing.filter(width, height);
     command

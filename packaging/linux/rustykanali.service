@@ -1,0 +1,30 @@
+[Unit]
+Description=RustyKanali display playback
+Documentation=https://github.com/NATroutter/RustyKanali
+After=systemd-udevd.service
+
+[Service]
+Type=simple
+User=rustykanali
+Group=rustykanali
+ExecStart=/usr/bin/rustykanali service
+Restart=on-failure
+RestartSec=2
+# Settings and logs live in /var/lib/rustykanali.
+StateDirectory=rustykanali
+# The playback socket lives in /run/rustykanali. Every local user may reach it.
+RuntimeDirectory=rustykanali
+RuntimeDirectoryMode=0755
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictRealtime=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -18,10 +18,10 @@ use windows_sys::Win32::System::Services::{
 };
 use windows_sys::core::{PWSTR, w};
 
-use super::ipc::{Request, Response};
 use super::pipe::{PIPE_NAME, Server};
-use super::playback::{self, Host, Job};
 use crate::error::{Context, Result};
+use crate::service::ipc::{Request, Response};
+use crate::service::playback::{self, Host, Job};
 use crate::windows::overlapped::Event;
 
 /// The argument the installer starts the service with to resume the media

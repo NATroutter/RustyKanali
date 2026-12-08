@@ -4,27 +4,26 @@ mod crop;
 mod process_job;
 mod tasks;
 mod toasts;
+mod tray;
+mod update;
 
 use std::io;
 use std::process::ExitCode;
 use std::sync::mpsc;
 
 use eframe::egui;
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::WindowsAndMessaging::{ICON_BIG, LoadIconW, SendMessageW, WM_SETICON};
 
-use crate::windows::service::ipc::{Message, Request};
-use crate::windows::service::playback::{self, Host, Job};
-use crate::windows::usbprint::PlaybackStop;
+use crate::device::PlaybackStop;
+use crate::service::ipc::{Message, Request};
+use crate::service::playback::{self, Host, Job};
 
 pub fn run() -> ExitCode {
-    let mut attached = [0; 2];
-    // Double-clicking creates a console for the EXE. Leave shared terminals alone.
-    if unsafe { GetConsoleProcessList(attached.as_mut_ptr(), 2) } == 1 {
-        unsafe { FreeConsole() };
+    #[cfg(windows)]
+    free_own_console();
+    if !tray::first_instance() {
+        return ExitCode::SUCCESS;
     }
+    crate::settings::tidy();
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1056.0, 804.0])
         .with_min_inner_size([700.0, 510.0]);
@@ -40,6 +39,11 @@ pub fn run() -> ExitCode {
         };
         viewport = viewport.with_icon(icon);
     }
+    // Wayland and X11 match the window to rustykanali.desktop by this id.
+    #[cfg(target_os = "linux")]
+    {
+        viewport = viewport.with_app_id("rustykanali");
+    }
     let options = eframe::NativeOptions {
         viewport,
         ..Default::default()
@@ -48,7 +52,9 @@ pub fn run() -> ExitCode {
         "RustyKanali",
         options,
         Box::new(|cc| {
+            #[cfg(windows)]
             set_taskbar_icon(cc);
+            tray::mark_window(cc);
             Ok(Box::new(app::Desktop::new(cc)))
         }),
     );
@@ -62,7 +68,25 @@ pub fn run() -> ExitCode {
     }
 }
 
+/// Double-clicking creates a console for the EXE. Leave shared terminals alone.
+#[cfg(windows)]
+fn free_own_console() {
+    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+
+    let mut attached = [0; 2];
+    if unsafe { GetConsoleProcessList(attached.as_mut_ptr(), 2) } == 1 {
+        unsafe { FreeConsole() };
+    }
+}
+
+#[cfg(windows)]
 fn set_taskbar_icon(context: &eframe::CreationContext<'_>) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        ICON_BIG, LoadIconW, SendMessageW, WM_SETICON,
+    };
+
     let Ok(window) = context.window_handle() else {
         return;
     };
@@ -94,7 +118,7 @@ fn send_to_desktop(message: &Message) {
     }
 }
 
-/// The desktop's own playback process, used while the Windows service is
+/// The desktop's own playback process, used while the background service is
 /// not installed. It reads requests from standard input until the desktop
 /// closes it, and holds the display like the service does.
 pub fn play_worker() -> ExitCode {

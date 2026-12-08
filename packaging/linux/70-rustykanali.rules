@@ -1,0 +1,4 @@
+# TRYX coolers with a display (USB vendor 391A).
+# The signed-in user (uaccess) and the RustyKanali service account may use them.
+# The file sorts before 73-seat-late.rules, which applies the uaccess tag.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="391a", MODE="0660", GROUP="rustykanali", TAG+="uaccess"

@@ -157,7 +157,6 @@ pub struct DeviceInfo {
 }
 
 impl DeviceInfo {
-    #[cfg(windows)]
     pub fn from_product(product: &str) -> Self {
         let mut info = Self::default();
         info.fields[3] = Some(product.to_owned());

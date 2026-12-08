@@ -10,8 +10,6 @@ use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
-use windows_sys::Win32::Foundation::SYSTEMTIME;
-use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 
 const MAX_FILE_SIZE: u64 = 1024 * 1024;
 const CRATE_TARGET: &str = env!("CARGO_CRATE_NAME");
@@ -154,7 +152,11 @@ fn format_line(timestamp: &str, record: &Record<'_>) -> String {
     format!("{timestamp} {:<5} {target}: {message}\n", record.level())
 }
 
+#[cfg(windows)]
 fn timestamp() -> String {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+
     let mut time = SYSTEMTIME::default();
     unsafe { GetLocalTime(&mut time) };
     format!(
@@ -166,6 +168,27 @@ fn timestamp() -> String {
         time.wMinute,
         time.wSecond,
         time.wMilliseconds
+    )
+}
+
+#[cfg(not(windows))]
+fn timestamp() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let seconds = libc::time_t::try_from(now.as_secs()).unwrap_or(libc::time_t::MAX);
+    // SAFETY: localtime_r fills the zeroed tm and keeps no pointer to it.
+    let mut time: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&seconds, &mut time) };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+        time.tm_year + 1900,
+        time.tm_mon + 1,
+        time.tm_mday,
+        time.tm_hour,
+        time.tm_min,
+        time.tm_sec,
+        now.subsec_millis()
     )
 }
 

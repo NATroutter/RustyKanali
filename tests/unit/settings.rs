@@ -75,6 +75,23 @@ fn values_from_one_file_per_setting_are_migrated_and_removed() {
 }
 
 #[test]
+fn tidying_migrates_old_settings_and_removes_unused_files() {
+    let folder = scratch_folder("tidy");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("update-checks"), "off").unwrap();
+    fs::write(folder.join("keepalive"), "on").unwrap();
+    super::tidy_at(&folder);
+    assert!(folder.join(SETTINGS_FILE).is_file());
+    assert!(!folder.join("update-checks").exists());
+    assert!(!folder.join("keepalive").exists());
+    assert!(!load(&folder).unwrap().update_checks);
+    // A second run changes nothing.
+    super::tidy_at(&folder);
+    assert!(!load(&folder).unwrap().update_checks);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn a_damaged_file_falls_back_to_the_defaults_and_is_replaced() {
     let folder = scratch_folder("damaged");
     fs::create_dir_all(&folder).unwrap();

@@ -1,7 +1,7 @@
-use std::fs::File;
-
-use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
-use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE, PIPE_WAIT};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::thread::JoinHandle;
 
 use super::*;
 use crate::playback::protocol::{put_integer, put_message, request};
@@ -92,52 +92,60 @@ fn candidate_selection_skips_failures_and_rejects_multiple_verified_displays() {
     );
 }
 
-/// A session on a named pipe. The returned file is the display's end.
-fn fake_display(name: &str) -> (File, Session) {
-    let pipe = format!(
-        r"\\.\pipe\RustyKanali.UsbTest.{name}.{}",
-        std::process::id()
-    );
-    let path: Vec<u16> = pipe.encode_utf16().chain([0]).collect();
-    let device = unsafe {
-        CreateNamedPipeW(
-            path.as_ptr(),
-            PIPE_ACCESS_DUPLEX,
-            PIPE_TYPE_BYTE | PIPE_WAIT,
-            1,
-            64 * 1024,
-            64 * 1024,
-            0,
-            ptr::null(),
-        )
-    };
-    assert_ne!(
-        device,
-        INVALID_HANDLE_VALUE,
-        "{}",
-        io::Error::last_os_error()
-    );
-    let device = unsafe { File::from_raw_handle(device) };
-    // The same access and flags as a real display.
-    let handle = unsafe {
-        CreateFileW(
-            path.as_ptr(),
-            GENERIC_READ | GENERIC_WRITE,
-            0,
-            ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_OVERLAPPED,
-            ptr::null_mut(),
-        )
-    };
-    assert_ne!(
-        handle,
-        INVALID_HANDLE_VALUE,
-        "{}",
-        io::Error::last_os_error()
-    );
-    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-    let session = Session::attach(handle, model("1021"), String::new()).unwrap();
+/// A display in memory. The test sends the display's replies. Dropping the
+/// sender unplugs the display.
+struct Memory {
+    replies: Mutex<Option<Receiver<Vec<u8>>>>,
+}
+
+struct MemoryReader {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for MemoryReader {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Transport for Memory {
+    fn write(&self, _: &[u8], _: Instant) -> Result<()> {
+        Ok(())
+    }
+
+    fn start_reader(self: Arc<Self>, mut sink: FrameSink) -> Result<Box<dyn Send>> {
+        let replies = self.replies.lock().unwrap().take().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                match replies.recv_timeout(Duration::from_millis(10)) {
+                    Ok(bytes) if !sink(Ok(&bytes)) => return,
+                    Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => {
+                        sink(Err("The display disconnected.".into()));
+                        return;
+                    }
+                }
+            }
+        });
+        Ok(Box::new(MemoryReader {
+            stop,
+            thread: Some(thread),
+        }))
+    }
+}
+
+fn fake_display() -> (Sender<Vec<u8>>, Session) {
+    let (device, replies) = mpsc::channel();
+    let transport = Arc::new(Memory {
+        replies: Mutex::new(Some(replies)),
+    });
+    let session = Session::attach(transport, model("1021"), String::new()).unwrap();
     (device, session)
 }
 
@@ -149,12 +157,10 @@ fn device_info_frame(track: u64) -> Vec<u8> {
 
 #[test]
 fn the_link_keeps_reading_while_no_request_is_running() {
-    use std::io::Write;
-
-    let (mut device, session) = fake_display("Idle");
+    let (device, session) = fake_display();
     // Nothing on the host side is waiting for this frame. The reader must
     // still collect it, which proves a read stays pending between requests.
-    device.write_all(&request(0, 0, 410, b"\x08\x00")).unwrap();
+    device.send(request(0, 0, 410, b"\x08\x00")).unwrap();
     let frame = session
         .frames
         .recv_timeout(Duration::from_secs(2))
@@ -165,12 +171,13 @@ fn the_link_keeps_reading_while_no_request_is_running() {
 
 #[test]
 fn exchanges_skip_unrelated_frames_and_match_their_own_transaction() {
-    use std::io::Write;
-
-    let (mut device, mut session) = fake_display("Exchange");
+    let (device, mut session) = fake_display();
     let mut stream = device_info_frame(5);
     stream.extend(device_info_frame(21));
-    device.write_all(&stream).unwrap();
+    // Split the stream inside a frame, as USB reads can.
+    let (head, tail) = stream.split_at(13);
+    device.send(head.to_vec()).unwrap();
+    device.send(tail.to_vec()).unwrap();
     let info = session
         .exchange(Query::DeviceInfo.request(21), |payload| {
             verify_device_reply(model("1021"), 21, payload)
@@ -191,7 +198,7 @@ fn exchanges_skip_unrelated_frames_and_match_their_own_transaction() {
 
 #[test]
 fn a_lost_link_fails_the_request_without_waiting_for_its_deadline() {
-    let (device, mut session) = fake_display("Lost");
+    let (device, mut session) = fake_display();
     drop(device);
     let started = Instant::now();
     let error = session
@@ -205,8 +212,22 @@ fn a_lost_link_fails_the_request_without_waiting_for_its_deadline() {
 }
 
 #[test]
+fn a_corrupt_stream_fails_the_request() {
+    let (device, mut session) = fake_display();
+    device.send(b"NOPE\x01\x00\x00\x00\x00".to_vec()).unwrap();
+    let error = session
+        .exchange_optional(
+            Query::DeviceInfo.request(21),
+            Duration::from_secs(5),
+            |payload| verify_device_reply(model("1021"), 21, payload),
+        )
+        .unwrap_err();
+    assert!(error.message().contains("out of sync"), "{error}");
+}
+
+#[test]
 fn closing_a_session_stops_its_reader_promptly() {
-    let (_device, session) = fake_display("Close");
+    let (_device, session) = fake_display();
     let started = Instant::now();
     drop(session);
     assert!(started.elapsed() < Duration::from_secs(1));
@@ -232,15 +253,4 @@ fn frames_are_reassembled_across_and_within_reads() {
     );
     let oversized = [b"TRYX".as_slice(), &(MAX_PAYLOAD as u32 + 1).to_le_bytes()].concat();
     assert!(FrameReader::default().push(&oversized).is_err());
-}
-
-#[test]
-fn empty_reads_back_off_to_a_bounded_interval() {
-    let mut delay = EMPTY_READ_MIN;
-    let mut seen = Vec::new();
-    for _ in 0..6 {
-        seen.push(delay.as_millis());
-        delay = next_empty_read_delay(delay);
-    }
-    assert_eq!(seen, [20, 40, 80, 160, 200, 200]);
 }

@@ -1,0 +1,160 @@
+name: Build and draft release
+
+on:
+  pull_request:
+  push:
+    branches: ['main']
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to build and draft (for example v0.1.0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+          # Cross-compiled. The image ships the MSVC ARM64 build tools. The
+          # tests run in the x64 job.
+          - arch: arm64
+            target: aarch64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          persist-credentials: false
+      - name: Install Rust MSVC
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --component rustfmt --component clippy --target ${{ matrix.target }}
+          rustup default stable-x86_64-pc-windows-msvc
+      - name: Check formatting
+        if: matrix.arch == 'x64'
+        run: cargo fmt --check
+      - name: Fetch Windows dependencies
+        run: cargo fetch --locked --target ${{ matrix.target }}
+      - name: Lint
+        run: cargo clippy --locked --offline --all-targets --target ${{ matrix.target }} -- -D warnings
+      - name: Test
+        if: matrix.arch == 'x64'
+        run: cargo test --locked --offline
+      - name: Build release
+        run: cargo build --locked --offline --release --target ${{ matrix.target }}
+      - name: Verify executable
+        if: matrix.arch == 'x64'
+        run: .\target\${{ matrix.target }}\release\RustyKanali.exe --version
+      - name: Build installer
+        shell: pwsh
+        run: |
+          # build.ps1 reads the host build from target\release for x64.
+          if ('${{ matrix.arch }}' -eq 'x64') {
+            New-Item -ItemType Directory -Force target\release | Out-Null
+            Copy-Item target\${{ matrix.target }}\release\RustyKanali.exe target\release\RustyKanali.exe
+          }
+          ./installer/build.ps1 -Arch ${{ matrix.arch }} -SkipCargo
+      - name: Package installer, executable and checksums
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/${{ matrix.target }}/release/RustyKanali.exe dist/RustyKanali-${{ matrix.arch }}.exe
+          Copy-Item target/installer/*-${{ matrix.arch }}.msi dist/
+          foreach ($file in Get-ChildItem dist -File) {
+            $hash = (Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($file.Name)" | Set-Content "$($file.FullName).sha256" -Encoding ascii
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RustyKanali-windows-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    # Debian 12 keeps the glibc floor at 2.35, so the packages install on
+    # Debian 12, Ubuntu 22.04 and newer, and every supported Fedora.
+    container: rust:1-bookworm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          persist-credentials: false
+      - name: Install Rust components and packaging tools
+        run: |
+          rustup component add rustfmt clippy
+          cargo install --locked cargo-deb cargo-generate-rpm
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked
+      - name: Build release
+        run: cargo build --locked --release
+      - name: Verify executable
+        run: ./target/release/RustyKanali --version
+      - name: Build packages and checksums
+        run: |
+          mkdir dist
+          cargo deb --no-build --output dist/
+          cargo generate-rpm --output dist/
+          cd dist
+          for file in *; do sha256sum "$file" > "$file.sha256"; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RustyKanali-linux-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
+  draft:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: RustyKanali-*
+          path: dist
+          merge-multiple: true
+      - name: Create or refresh draft
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $tag = $env:RELEASE_TAG
+          if ($tag -cnotmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$') {
+            throw "Expected a version tag, such as v0.1.0."
+          }
+          $assets = @(Get-ChildItem dist -File | ForEach-Object FullName)
+          $draft = gh release view $tag --repo $env:GITHUB_REPOSITORY --json isDraft --jq '.isDraft' 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            if ($draft -ne 'true') { throw "Release $tag is already published." }
+            gh release upload $tag @assets --clobber --repo $env:GITHUB_REPOSITORY
+          } else {
+            gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --draft --verify-tag --title "RustyKanali $tag" --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

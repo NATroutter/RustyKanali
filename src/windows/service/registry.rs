@@ -15,8 +15,8 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::core::{PCWSTR, w};
 
+use crate::device::{self, MAX_DISPLAY_KEY};
 use crate::windows::security::SecurityDescriptor;
-use crate::windows::usbprint::{self, MAX_DISPLAY_KEY};
 
 const PARAMETERS: PCWSTR = w!(r"SYSTEM\CurrentControlSet\Services\RustyKanali\Parameters");
 const PREFERRED_DISPLAY: PCWSTR = w!("PreferredDisplay");
@@ -92,7 +92,7 @@ pub fn preferred_display() -> io::Result<Option<String>> {
         .position(|&unit| unit == 0)
         .unwrap_or(value.len());
     let key = String::from_utf16(&value[..length]).map_err(|_| invalid_preference())?;
-    if !usbprint::valid_display_key(&key) {
+    if !device::valid_display_key(&key) {
         return Err(invalid_preference());
     }
     Ok(Some(key))
@@ -158,7 +158,7 @@ fn open_for_writing() -> io::Result<RegistryKey> {
 }
 
 pub fn save_preferred_display(key: &str) -> io::Result<()> {
-    if !usbprint::valid_display_key(key) {
+    if !device::valid_display_key(key) {
         return Err(invalid_preference());
     }
     let handle = open_for_writing()?;

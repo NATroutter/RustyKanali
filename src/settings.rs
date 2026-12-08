@@ -7,17 +7,16 @@
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io;
-use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
-use windows_sys::Win32::System::Com::CoTaskMemFree;
-use windows_sys::Win32::UI::Shell::{
-    FOLDERID_LocalAppData, FOLDERID_ProgramFiles, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath,
-};
-use windows_sys::core::GUID;
+
+/// The name of the FFmpeg executable.
+#[cfg(windows)]
+pub const FFMPEG: &str = "ffmpeg.exe";
+#[cfg(not(windows))]
+pub const FFMPEG: &str = "ffmpeg";
 
 const SETTINGS_FILE: &str = "settings.json";
 /// Held while a process reads, changes and writes the settings file.
@@ -36,6 +35,8 @@ struct Settings {
     service_playback: bool,
     /// Interface key of the display that standalone playback uses.
     preferred_display: Option<String>,
+    /// Whether closing the window hides it to the tray.
+    close_to_tray: bool,
 }
 
 impl Default for Settings {
@@ -47,13 +48,42 @@ impl Default for Settings {
             ignored_release: None,
             service_playback: false,
             preferred_display: None,
+            close_to_tray: true,
         }
     }
 }
 
 /// Per-user data folder.
+#[cfg(windows)]
 fn directory() -> io::Result<PathBuf> {
+    use windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData;
     Ok(known_folder(&FOLDERID_LocalAppData)?.join("RustyKanali"))
+}
+
+/// Per-user data folder. The system service uses the state folder that
+/// systemd passes in `STATE_DIRECTORY`.
+#[cfg(not(windows))]
+fn directory() -> io::Result<PathBuf> {
+    let variable = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    if let Some(state) = variable("STATE_DIRECTORY") {
+        // systemd separates several folders with colons. The unit has one.
+        let state = state
+            .to_string_lossy()
+            .split(':')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        return Ok(PathBuf::from(state));
+    }
+    let data = match variable("XDG_DATA_HOME") {
+        Some(data) => PathBuf::from(data),
+        None => {
+            let home = variable("HOME")
+                .ok_or_else(|| io::Error::other("The HOME environment variable is not set."))?;
+            PathBuf::from(home).join(".local/share")
+        }
+    };
+    Ok(data.join("rustykanali"))
 }
 
 fn current() -> io::Result<Settings> {
@@ -155,7 +185,12 @@ mod legacy {
             ignored_release: read("ignored-release")?,
             service_playback: read("service-playback")?.as_deref() == Some("on"),
             preferred_display: read("preferred-display")?,
+            close_to_tray: true,
         })
+    }
+
+    pub(super) fn present(directory: &Path) -> bool {
+        FILES.iter().any(|name| directory.join(name).is_file())
     }
 
     pub(super) fn remove(directory: &Path) {
@@ -165,6 +200,34 @@ mod legacy {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => log::warn!("Could not remove the old setting {name}. {error}"),
             }
+        }
+    }
+}
+
+/// Files that older versions left in the data folder and nothing reads.
+const OBSOLETE_FILES: [&str; 1] = ["keepalive"];
+
+/// Moves settings of older versions into the settings file and removes files
+/// that are no longer used. Runs when the desktop starts.
+pub fn tidy() {
+    let Ok(directory) = directory() else {
+        return;
+    };
+    tidy_at(&directory);
+}
+
+fn tidy_at(directory: &Path) {
+    if !directory.join(SETTINGS_FILE).exists()
+        && legacy::present(directory)
+        && let Err(error) = update(directory, |_| {})
+    {
+        log::warn!("Could not move the old settings into the settings file. {error}");
+    }
+    for name in OBSOLETE_FILES {
+        match fs::remove_file(directory.join(name)) {
+            Ok(()) => log::info!("Removed the unused file {name}."),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => log::warn!("Could not remove the unused file {name}. {error}"),
         }
     }
 }
@@ -189,7 +252,7 @@ pub fn ffmpeg() -> io::Result<OsString> {
             .map(PathBuf::into_os_string)
             .ok_or_else(|| io::Error::other("Choose an FFmpeg folder in Settings."));
     }
-    Ok(std::env::var_os("RUSTYKANALI_FFMPEG").unwrap_or_else(|| "ffmpeg.exe".into()))
+    Ok(std::env::var_os("RUSTYKANALI_FFMPEG").unwrap_or_else(|| FFMPEG.into()))
 }
 
 pub fn configured_ffmpeg() -> io::Result<Option<PathBuf>> {
@@ -209,9 +272,11 @@ pub fn set_ffmpeg(path: &Path) -> io::Result<()> {
         || !path.is_file()
         || !path
             .file_name()
-            .is_some_and(|name| name.eq_ignore_ascii_case("ffmpeg.exe"))
+            .is_some_and(|name| name.eq_ignore_ascii_case(FFMPEG))
     {
-        return Err(io::Error::other("Choose an existing ffmpeg.exe file."));
+        return Err(io::Error::other(format!(
+            "Choose an existing {FFMPEG} file."
+        )));
     }
     if path.to_str().is_none() {
         return Err(io::Error::other("Unsupported characters in FFmpeg path"));
@@ -225,6 +290,14 @@ pub fn update_checks() -> io::Result<bool> {
 
 pub fn set_update_checks(enabled: bool) -> io::Result<()> {
     change(|settings| settings.update_checks = enabled)
+}
+
+pub fn close_to_tray() -> io::Result<bool> {
+    Ok(current()?.close_to_tray)
+}
+
+pub fn set_close_to_tray(enabled: bool) -> io::Result<()> {
+    change(|settings| settings.close_to_tray = enabled)
 }
 
 pub fn ignored_release() -> io::Result<Option<String>> {
@@ -243,11 +316,12 @@ pub fn set_service_playback(enabled: bool) -> io::Result<()> {
     change(|settings| settings.service_playback = enabled)
 }
 
-/// The display chosen for playback. The service keeps its choice in the
-/// registry, because it runs under another account than the desktop.
+/// The display chosen for playback. The service runs under another account
+/// than the desktop, so it keeps its choice elsewhere: in the registry on
+/// Windows and in its state folder on Linux.
 pub fn preferred_display(service: bool) -> io::Result<Option<String>> {
     if service {
-        crate::windows::service::registry::preferred_display()
+        crate::service::preferred_display()
     } else {
         Ok(current()?.preferred_display)
     }
@@ -255,17 +329,39 @@ pub fn preferred_display(service: bool) -> io::Result<Option<String>> {
 
 pub fn set_preferred_display(service: bool, key: &str) -> io::Result<()> {
     if service {
-        crate::windows::service::registry::save_preferred_display(key)
+        crate::service::save_preferred_display(key)
     } else {
         change(|settings| settings.preferred_display = Some(key.to_owned()))
     }
 }
 
+/// The display saved in the settings in `directory`. The Linux service and
+/// root, acting for it through pkexec, read the service's folder this way.
+#[cfg(not(windows))]
+pub fn preferred_display_at(directory: &Path) -> io::Result<Option<String>> {
+    Ok(load(directory)?.preferred_display)
+}
+
+#[cfg(not(windows))]
+pub fn set_preferred_display_at(directory: &Path, key: &str) -> io::Result<()> {
+    update(directory, |settings| {
+        settings.preferred_display = Some(key.to_owned());
+    })
+}
+
+#[cfg(windows)]
 pub fn program_files() -> io::Result<PathBuf> {
+    use windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles;
     known_folder(&FOLDERID_ProgramFiles)
 }
 
-fn known_folder(id: &GUID) -> io::Result<PathBuf> {
+#[cfg(windows)]
+fn known_folder(id: &windows_sys::core::GUID) -> io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath};
+
     let mut path = null_mut();
     // DONT_VERIFY: the folder may not exist yet for a fresh service profile.
     let result =

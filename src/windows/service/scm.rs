@@ -80,32 +80,19 @@ pub fn open_for_removal() -> Result<Option<ScHandle>> {
     open(SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE)
 }
 
-/// The service state as the desktop presents it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum State {
-    Stopped,
-    Starting,
-    Stopping,
-    Running {
-        pid: u32,
-    },
-    /// Paused or changing pause state. RustyKanali never requests these.
-    Other,
-}
+pub use crate::service::State;
 
-impl State {
-    fn from_status(status: &SERVICE_STATUS_PROCESS) -> Self {
-        match status.dwCurrentState {
-            SERVICE_STOPPED => Self::Stopped,
-            SERVICE_START_PENDING => Self::Starting,
-            SERVICE_STOP_PENDING => Self::Stopping,
-            // The process ID is set once the service process exists.
-            SERVICE_RUNNING if status.dwProcessId != 0 => Self::Running {
-                pid: status.dwProcessId,
-            },
-            SERVICE_RUNNING => Self::Starting,
-            _ => Self::Other,
-        }
+fn state_of(status: &SERVICE_STATUS_PROCESS) -> State {
+    match status.dwCurrentState {
+        SERVICE_STOPPED => State::Stopped,
+        SERVICE_START_PENDING => State::Starting,
+        SERVICE_STOP_PENDING => State::Stopping,
+        // The process ID is set once the service process exists.
+        SERVICE_RUNNING if status.dwProcessId != 0 => State::Running {
+            pid: status.dwProcessId,
+        },
+        SERVICE_RUNNING => State::Starting,
+        _ => State::Other,
     }
 }
 
@@ -133,7 +120,7 @@ pub fn status() -> Result<Option<SERVICE_STATUS_PROCESS>> {
 
 /// The service state. `Ok(None)` means the service is not installed.
 pub fn state() -> Result<Option<State>> {
-    Ok(status()?.as_ref().map(State::from_status))
+    Ok(status()?.as_ref().map(state_of))
 }
 
 /// Reads the service configuration.

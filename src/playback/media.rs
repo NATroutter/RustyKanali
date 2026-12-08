@@ -1,8 +1,8 @@
+use crate::device::Session;
 use crate::error::Context;
 use crate::playback::protocol::{
     command, fields, put_integer, put_message, raw_fields, request, response_body,
 };
-use crate::windows::usbprint::Session;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -330,7 +330,7 @@ pub fn encode(path: &Path, image_only: bool, format: Format) -> Result<Prepared,
             half: false,
         },
         super::render::Framing::FIT_ON_BLACK,
-        None,
+        super::render::Clip::default(),
         std::process::Command::spawn,
         |_| {},
     )

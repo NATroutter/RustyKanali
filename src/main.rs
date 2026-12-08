@@ -1,21 +1,35 @@
 use std::process::ExitCode;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod desktop;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
+mod device;
+#[cfg(any(windows, target_os = "linux"))]
+mod download;
+#[cfg(any(windows, target_os = "linux"))]
 mod error;
-#[cfg(windows)]
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(any(windows, target_os = "linux"))]
 mod logging;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux"))]
+mod net;
+#[cfg(any(windows, target_os = "linux", test))]
 mod playback;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
+mod process;
+#[cfg(any(windows, target_os = "linux"))]
+mod service;
+#[cfg(any(windows, target_os = "linux"))]
 mod settings;
+#[cfg(any(windows, target_os = "linux"))]
+mod watchdog;
 #[cfg(windows)]
 mod windows;
 
 const HELP: &str = "RustyKanali\n\nUsage: RustyKanali [probe|devices|inspect|show-image|show|gui|stop]\n\n  probe     Discover connected TRYX display USB interfaces\n  devices   List connected TRYX printer-class displays\n  inspect   Read DeviceInfo and FileList from one connected cooler\n  show-image PATH [SECONDS [PAUSE_SECONDS] | --keepalive]   Upload and Apply a still image\n  show PATH [SECONDS|--keepalive]         Upload and Apply an image, GIF or video\n  gui                                    Open the playback window\n  stop                                   End background playback";
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
@@ -28,18 +42,18 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         _ => {
-            eprintln!("RustyKanali requires Windows.");
+            eprintln!("RustyKanali requires Windows or Linux.");
             ExitCode::from(2)
         }
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn main() -> ExitCode {
     cli::run()
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod cli {
     use std::ffi::{OsStr, OsString};
     use std::io;
@@ -48,14 +62,14 @@ mod cli {
     use std::sync::Arc;
 
     use super::HELP;
+    use crate::device::{self, PlaybackStop, Session};
     use crate::error::{Context, Result};
     use crate::logging::{self, Role};
     use crate::playback::media::{self, Layout};
+    use crate::service::ipc::{Message, Request, Response};
+    use crate::service::{self, ServiceChange};
     use crate::settings;
-    use crate::windows::service::ipc::{Message, Request, Response};
-    use crate::windows::service::{self, ServiceChange};
-    use crate::windows::usbprint::{self, PlaybackStop, Session};
-    use crate::windows::{self, watchdog};
+    use crate::watchdog;
 
     /// Seconds for a command that probes the displays.
     const DISCOVERY_DEADLINE: u64 = 12;
@@ -94,16 +108,19 @@ mod cli {
             [Some("probe")] => report(probe()),
             [Some("devices")] => report(devices()),
             [Some("inspect")] => report(watchdog::deadline(INSPECT_DEADLINE, Session::inspect)),
-            [Some("service")] => report(service::dispatch()),
+            [Some("service")] => report(service::run()),
+            #[cfg(windows)]
             [Some("before-install")] => report(service::before_install()),
+            #[cfg(windows)]
             [Some("after-install")] => report(service::after_install()),
             [Some("list-verified-displays")] => list_verified_displays(),
             [Some("stop")] => report(service::stop_playback()),
             [Some("select-service-display"), _] => {
                 report(display_key(args[1]).and_then(service::set_stopped_preference))
             }
+            #[cfg(windows)]
             [Some("create-shortcut"), _] => report(
-                windows::shortcut::create(Path::new(args[1]))
+                crate::windows::shortcut::create(Path::new(args[1]))
                     .map(drop)
                     .context("Could not create the shortcut."),
             ),
@@ -141,13 +158,13 @@ mod cli {
     fn display_key(argument: &OsStr) -> Result<&str> {
         argument
             .to_str()
-            .filter(|key| usbprint::valid_display_key(key))
+            .filter(|key| device::valid_display_key(key))
             .ok_or_else(|| "Invalid selected display.".into())
     }
 
     fn probe() -> Result<()> {
-        match windows::count_display_interfaces()? {
-            0 => Err(windows::no_display()),
+        match device::count_display_interfaces()? {
+            0 => Err(device::no_display()),
             count => {
                 println!("TRYX: {count} connected display USB interface(s)");
                 Ok(())
@@ -156,7 +173,7 @@ mod cli {
     }
 
     fn devices() -> Result<()> {
-        let displays = windows::detected_displays()?;
+        let displays = device::detected_displays()?;
         if displays.is_empty() {
             println!("No known TRYX printer interfaces detected.");
         }
@@ -183,7 +200,7 @@ mod cli {
         let result = watchdog::deadline(DISCOVERY_DEADLINE, || {
             let selected = settings::preferred_display(true)
                 .context("Could not read the service display preference.")?;
-            usbprint::list_verified(None, selected.as_deref())
+            device::list_verified(None, selected.as_deref())
         });
         match Message::Reply(result.map(Response::Displays)).write_to(io::stdout().lock()) {
             Ok(()) => ExitCode::SUCCESS,
@@ -236,13 +253,13 @@ mod cli {
 
     fn play(path: &Path, image_only: bool, hold: Hold) -> Result<()> {
         let service_pid = service::running_pid()?;
-        let format = match windows::connected_format() {
+        let format = match device::connected_format() {
             Ok(format) => format,
             // Several displays are connected. Ask whoever holds the selection.
             Err(_) => match service_pid {
                 Some(pid) => {
                     let status = service::call(pid, &Request::ReadDisplay)?.into_display()?;
-                    windows::device_format(&status.product_id)
+                    device::device_format(&status.product_id)
                         .ok_or("The playback service returned an unrecognized USB identity.")?
                 }
                 None => {
@@ -256,16 +273,18 @@ mod cli {
                 Hold::None => false,
                 Hold::UntilStopped => true,
                 Hold::Timed { .. } => {
-                    return Err(
-                        "Timed USB diagnostics require the Windows service to be stopped.".into(),
-                    );
+                    return Err(format!(
+                        "Timed USB diagnostics require the {} to be stopped.",
+                        service::NAME
+                    )
+                    .into());
                 }
             };
             let layout = Arc::new(Layout::Full(media::encode(path, image_only, format)?));
             service::call(pid, &Request::Apply { layout, keep })?.into_done()?;
             println!("The service uploaded and applied the media.");
             if keep {
-                println!("The Windows service keeps the display playing.");
+                println!("The {} keeps the display playing.", service::NAME);
             }
             return Ok(());
         }

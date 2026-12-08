@@ -2,7 +2,7 @@ use super::*;
 
 fn models(ids: &[&str]) -> Vec<&'static Model> {
     ids.iter()
-        .map(|id| windows::model(id).expect("a supported product ID"))
+        .map(|id| device::model(id).expect("a supported product ID"))
         .collect()
 }
 
@@ -71,30 +71,40 @@ fn about_opens_from_the_bottom_of_the_sidebar_and_links_to_github() {
 
 #[test]
 fn closing_the_desktop_exits_playback_children() {
-    use std::os::windows::io::AsRawHandle;
-    use std::os::windows::process::CommandExt;
+    use crate::process::CommandExt;
     use std::process::Command;
-    use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
     let ctx = egui::Context::default();
     let desktop = Desktop::with_context(&ctx);
     let events = desktop.events.clone();
-    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
-    let mut command = Command::new(system.join("System32/WindowsPowerShell/v1.0/powershell.exe"));
-    command.creation_flags(0x0800_0000).args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        "Start-Sleep -Seconds 30",
-    ]);
+    #[cfg(windows)]
+    let mut command = {
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let mut command =
+            Command::new(system.join("System32/WindowsPowerShell/v1.0/powershell.exe"));
+        command.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep -Seconds 30",
+        ]);
+        command
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        command
+    };
+    command.no_window();
     let mut child = events.spawn_owned(&mut command).unwrap();
     assert!(child.try_wait().unwrap().is_none());
     drop(desktop);
-    assert_eq!(
-        unsafe { WaitForSingleObject(child.as_raw_handle(), 5_000) },
-        0
-    );
-    child.wait().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the child outlived the desktop");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert!(events.spawn_owned(&mut command).is_err());
 }
 
@@ -109,7 +119,7 @@ fn settings_page_renders_with_the_embedded_logo_and_native_widgets() {
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                vec2(870.0, 620.0),
+                vec2(870.0, 760.0),
             )),
             ..Default::default()
         },
@@ -127,14 +137,27 @@ fn settings_page_renders_with_the_embedded_logo_and_native_widgets() {
             })
             .unwrap()
     };
+    let (service, install) = if cfg!(windows) {
+        ("Windows service", "Install service")
+    } else {
+        ("System service", "Enable service")
+    };
     assert!(text_pos("Display devices").y < text_pos("General").y);
-    assert!(text_pos("General").y < text_pos("App shortcut").y);
-    assert!(text_pos("App shortcut").y < text_pos("Automatic update checks").y);
-    assert!(text_pos("Automatic update checks").y < text_pos("Windows service").y);
-    assert!(text_pos("Windows service").y < text_pos("Install service").y);
-    assert!(text_pos("Start service with Windows").y < text_pos("FFmpeg").y);
-    assert!(text_pos("Install service").x > text_pos("Installation").x);
-    assert!(text_pos("Create shortcut…").x > text_pos("App shortcut").x);
+    assert!(text_pos("General").y < text_pos("Automatic update checks").y);
+    #[cfg(windows)]
+    {
+        assert!(text_pos("General").y < text_pos("App shortcut").y);
+        assert!(text_pos("App shortcut").y < text_pos("Automatic update checks").y);
+        assert!(text_pos("Create shortcut…").x > text_pos("App shortcut").x);
+        assert!(text_pos("Start service with Windows").y < text_pos("FFmpeg").y);
+    }
+    assert!(
+        text_pos("Automatic update checks").y < text_pos("Keep running in the tray when closed").y
+    );
+    assert!(text_pos("Keep running in the tray when closed").y < text_pos(service).y);
+    assert!(text_pos(service).y < text_pos(install).y);
+    assert!(text_pos(install).y < text_pos("FFmpeg").y);
+    assert!(text_pos(install).x > text_pos("Installation").x);
     assert!(text_pos("Check now").x > text_pos("Automatic update checks").x);
     assert_eq!(ServiceState::Absent.action(), Some(true));
     assert_eq!(ServiceState::Running.action(), Some(false));
@@ -147,7 +170,7 @@ fn display_descriptor_failure_is_shown_in_settings_and_the_top_bar() {
     let mut desktop = Desktop::with_context(&ctx);
     desktop.page = Page::Settings;
     desktop.service = ServiceState::Running;
-    desktop.devices = Err(windows::display_not_identified());
+    desktop.devices = Err(device::display_not_identified());
     assert!(!desktop.can_control_display());
 
     let output = ctx.run(
@@ -166,7 +189,7 @@ fn display_descriptor_failure_is_shown_in_settings_and_the_top_bar() {
         )
     };
     assert!(has_text("Display USB error"));
-    let not_identified = windows::display_not_identified();
+    let not_identified = device::display_not_identified();
     assert!(has_text(not_identified.message()));
     assert!(!has_text("No supported TRYX display connected"));
 }
@@ -244,15 +267,27 @@ fn manual_update_results_work_with_automatic_checks_disabled() {
     desktop.update_busy = true;
     desktop.event(Event::UpdateChecked {
         manual: false,
-        result: Ok(Some("99.0.0".into())),
+        result: Ok(Some(super::update::Release {
+            version: "99.0.0".into(),
+            installer: None,
+        })),
     });
     assert!(desktop.update_available.is_none());
     assert!(!desktop.update_busy);
     desktop.event(Event::UpdateChecked {
         manual: true,
-        result: Ok(Some("99.0.0".into())),
+        result: Ok(Some(super::update::Release {
+            version: "99.0.0".into(),
+            installer: None,
+        })),
     });
-    assert_eq!(desktop.update_available.as_deref(), Some("99.0.0"));
+    assert_eq!(
+        desktop
+            .update_available
+            .as_ref()
+            .map(|release| release.version.as_str()),
+        Some("99.0.0")
+    );
     desktop.event(Event::UpdateChecked {
         manual: true,
         result: Ok(None),
@@ -342,21 +377,15 @@ fn settings_show_display_selection_only_for_multiple_verified_displays() {
         )
     };
     assert!(!has_text(&render(&mut desktop), "Choose a display"));
-    desktop
-        .display_list
-        .verified
-        .push(windows::usbprint::VerifiedDisplay {
-            id: "1021".into(),
-            key: r"\\?\usb#vid_391a&pid_1021#one".into(),
-        });
+    desktop.display_list.verified.push(device::VerifiedDisplay {
+        id: "1021".into(),
+        key: r"\\?\usb#vid_391a&pid_1021#one".into(),
+    });
     assert!(!has_text(&render(&mut desktop), "Choose a display"));
-    desktop
-        .display_list
-        .verified
-        .push(windows::usbprint::VerifiedDisplay {
-            id: "2011".into(),
-            key: r"\\?\usb#vid_391a&pid_2011#two".into(),
-        });
+    desktop.display_list.verified.push(device::VerifiedDisplay {
+        id: "2011".into(),
+        key: r"\\?\usb#vid_391a&pid_2011#two".into(),
+    });
     assert!(has_text(&render(&mut desktop), "Choose a display"));
     desktop.display_list.selected = Some(desktop.display_list.verified[1].key.clone());
     assert_eq!(desktop.playback_format(), Format::Turris);
@@ -378,6 +407,11 @@ fn service_controls_follow_installation_and_running_state() {
             egui::CentralPanel::default().show(ctx, |ui| desktop.service_card(ui));
         })
     };
+    let (install, uninstall) = if cfg!(windows) {
+        ("Install service", "Uninstall service")
+    } else {
+        ("Enable service", "Disable service")
+    };
     let disabled = |output: &egui::FullOutput, label, role| {
         output
             .platform_output
@@ -392,10 +426,11 @@ fn service_controls_follow_installation_and_running_state() {
             .unwrap_or_else(|| panic!("expected a service control named {label}"))
     };
     let portable = render(ServiceState::Absent, false);
-    assert!(disabled(&portable, "Install service", Role::Button));
+    assert!(disabled(&portable, install, Role::Button));
     let absent = render(ServiceState::Absent, true);
-    assert!(!disabled(&absent, "Install service", Role::Button));
+    assert!(!disabled(&absent, install, Role::Button));
     assert!(disabled(&absent, "Start service", Role::Button));
+    #[cfg(windows)]
     assert!(disabled(
         &absent,
         "Start service with Windows",
@@ -403,6 +438,7 @@ fn service_controls_follow_installation_and_running_state() {
     ));
     let stopped = render(ServiceState::Stopped, true);
     assert!(!disabled(&stopped, "Start service", Role::Button));
+    #[cfg(windows)]
     assert!(!disabled(
         &stopped,
         "Start service with Windows",
@@ -410,7 +446,7 @@ fn service_controls_follow_installation_and_running_state() {
     ));
     let running = render(ServiceState::Running, true);
     assert!(!disabled(&running, "Stop service", Role::Button));
-    assert!(!disabled(&running, "Uninstall service", Role::Button));
+    assert!(!disabled(&running, uninstall, Role::Button));
 }
 
 #[test]
@@ -535,7 +571,7 @@ fn media_waits_for_the_display_and_applies_only_the_latest_selection() {
     let ctx = egui::Context::default();
     let mut desktop = Desktop::with_context(&ctx);
     desktop.service = ServiceState::Running;
-    desktop.devices = Err(windows::display_not_identified());
+    desktop.devices = Err(device::display_not_identified());
     let (worker, requests) = mpsc::channel();
     desktop.worker = worker;
 
@@ -589,6 +625,51 @@ fn display_status_retries_after_a_usb_timeout() {
         "The reported TRYX product does not match this USB ID.".into(),
     )));
     assert!(desktop.display_retry.is_none());
+}
+
+#[test]
+fn tray_menu_controls_brightness_recent_media_and_the_window() {
+    let ctx = egui::Context::default();
+    let mut desktop = Desktop::with_context(&ctx);
+    desktop.service = ServiceState::Running;
+    desktop.devices = Err(device::display_not_identified());
+    let target = Target::new(desktop.playback_format(), false).unwrap();
+    desktop.recent = (0..12)
+        .map(|id| {
+            RecentTile::new(
+                &ctx,
+                Layout::Full(Recent {
+                    id,
+                    name: format!("Media {id}"),
+                    target,
+                    thumbnail: std::sync::Arc::from([]),
+                }),
+            )
+        })
+        .collect();
+
+    let menu = desktop.tray_menu();
+    assert!(!menu.can_control);
+    assert_eq!(menu.recent.len(), tray::RECENT_ITEMS);
+    assert_eq!(menu.recent[0], "Media 0");
+    desktop.tray_action(tray::Action::Brightness(50));
+    desktop.tray_action(tray::Action::Play(2));
+    assert!(desktop.brightness_write.is_none());
+    assert!(desktop.pending.is_none());
+
+    desktop.devices = Ok(models(&["1021"]));
+    assert!(desktop.tray_menu().can_control);
+    desktop.tray_action(tray::Action::Brightness(75));
+    assert_eq!(desktop.brightness, Some(75));
+    assert!(matches!(desktop.brightness_write, Some((75, _))));
+    desktop.tray_action(tray::Action::Play(2));
+    assert!(matches!(&desktop.pending, Some(Layout::Full(choice)) if choice.recent().id == 2));
+
+    desktop.tray_action(tray::Action::Open);
+    assert!(desktop.show_window);
+    assert!(!desktop.quitting);
+    desktop.tray_action(tray::Action::Quit);
+    assert!(desktop.quitting);
 }
 
 #[test]
@@ -1082,6 +1163,7 @@ fn crop_dialog_keeps_done_visible_at_the_right_and_confirms_the_selection() {
         render::Preview {
             image: image::RgbaImage::new(480, 270),
             duration: None,
+            animated: false,
         },
         [0, 0, 0],
     );
@@ -1172,6 +1254,118 @@ fn crop_dialog_keeps_done_visible_at_the_right_and_confirms_the_selection() {
 }
 
 #[test]
+fn trimming_a_video_moves_the_start_and_loads_its_frame() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let _desktop = Desktop::with_context(&ctx);
+    let loads = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = loads.clone();
+    let mut editor = crop::Editor::new(
+        &ctx,
+        PathBuf::from("Clip.mp4"),
+        Target::FULL,
+        render::Preview {
+            image: image::RgbaImage::new(480, 270),
+            duration: Some(10.0),
+            animated: true,
+        },
+        [0, 0, 0],
+    )
+    .with_frames(std::sync::Arc::new(move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Ok(image::RgbaImage::new(480, 270))
+    }));
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(700.0, 510.0));
+    let mut run = |events| {
+        let mut result = None;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| result = editor.show(ctx),
+        );
+        (output, result)
+    };
+    let _ = run(Vec::new());
+    let (output, _) = run(Vec::new());
+    let track = output
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .find_map(|(_, node)| {
+            node.label()
+                .is_some_and(|label| label.starts_with("Trim 0:00.0 – 0:10.0"))
+                .then(|| node.bounds())
+        })
+        .flatten()
+        .expect("expected the trim control");
+    let start = egui::pos2(track.x0 as f32 + 7.0, ((track.y0 + track.y1) / 2.0) as f32);
+    let middle = egui::pos2(((track.x0 + track.x1) / 2.0) as f32, start.y);
+    for event in [
+        egui::Event::PointerMoved(start),
+        egui::Event::PointerButton {
+            pos: start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+        egui::Event::PointerMoved(middle),
+        egui::Event::PointerButton {
+            pos: middle,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ] {
+        let _ = run(vec![event]);
+    }
+    // The frame loads on a worker thread.
+    for _ in 0..100 {
+        if loads.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(loads.load(Ordering::SeqCst) > 0);
+    let (output, _) = run(Vec::new());
+    let done = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == "Done" => {
+                Some(egui::Rect::from_min_size(text.pos, text.galley.size()).center())
+            }
+            _ => None,
+        })
+        .unwrap();
+    let mut result = None;
+    for pressed in [true, false] {
+        let (_, value) = run(vec![
+            egui::Event::PointerMoved(done),
+            egui::Event::PointerButton {
+                pos: done,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        result = result.or(value);
+    }
+    let Some(Some(source)) = result else {
+        panic!("expected Done to confirm the trim")
+    };
+    assert!((source.clip.start - 5.0).abs() < 0.2, "{:?}", source.clip);
+    assert_eq!(source.clip.end, None);
+    assert_eq!(source.clip.length().map(f64::round), Some(5.0));
+}
+
+#[test]
 fn interface_text_cannot_be_selected() {
     let ctx = egui::Context::default();
     let _desktop = Desktop::with_context(&ctx);
@@ -1190,6 +1384,7 @@ fn fit_mode_picks_the_background_from_the_image() {
         render::Preview {
             image: image::RgbaImage::from_pixel(480, 270, teal),
             duration: None,
+            animated: false,
         },
         [0, 0, 0],
     );

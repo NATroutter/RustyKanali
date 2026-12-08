@@ -46,7 +46,7 @@ fn crop_preview_and_split_encode_use_the_selected_source_area() {
         false,
         Target::HALF,
         Framing::Crop(crop),
-        preview.duration,
+        Clip::whole(preview.duration),
         Command::spawn,
         |fraction| progress.push(fraction),
     )
@@ -95,7 +95,7 @@ fn crop_preview_and_split_encode_use_the_selected_source_area() {
             false,
             target,
             Framing::FIT_ON_BLACK,
-            None,
+            Clip::default(),
             Command::spawn,
             |_| {},
         )
@@ -126,6 +126,60 @@ fn crop_preview_and_split_encode_use_the_selected_source_area() {
             image::load_from_memory_with_format(&output.stdout, image::ImageFormat::Png).unwrap();
         assert_eq!((image.width(), image.height()), (width, height));
     }
+    // Trimming keeps only the chosen second of a three second video.
+    let long = folder.join("three seconds.mp4");
+    let result = Command::new(crate::settings::ffmpeg().unwrap())
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=s=320x240:d=3:r=30",
+            "-c:v",
+            "libx264",
+        ])
+        .arg(&long)
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let at = super::frame(&long, 2.5, Command::spawn).unwrap();
+    assert_eq!(
+        at.dimensions(),
+        super::preview(&long, Command::spawn)
+            .unwrap()
+            .image
+            .dimensions()
+    );
+    let clip = Clip {
+        start: 1.0,
+        end: Some(2.0),
+        duration: Some(3.0),
+    };
+    assert_eq!(clip.length(), Some(1.0));
+    let trimmed = encode(
+        &long,
+        false,
+        Target::FULL,
+        Framing::FIT_ON_BLACK,
+        clip,
+        Command::spawn,
+        |_| {},
+    )
+    .unwrap();
+    fs::write(&stream, trimmed.wire().1).unwrap();
+    let packets = Command::new(crate::settings::ffmpeg().unwrap())
+        .args(["-v", "error", "-i"])
+        .arg(&stream)
+        .args(["-c", "copy", "-f", "framecrc", "-"])
+        .output()
+        .unwrap();
+    let count = String::from_utf8_lossy(&packets.stdout)
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .count();
+    assert_eq!(count, 30);
+    fs::remove_file(long).unwrap();
     fs::remove_file(still).unwrap();
     fs::remove_file(fixture).unwrap();
     fs::remove_file(stream).unwrap();

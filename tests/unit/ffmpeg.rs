@@ -1,7 +1,13 @@
+#[cfg(windows)]
 use std::fs;
+#[cfg(windows)]
 use std::process::Command;
 
-use super::{DownloadProgress, download, folder_is_empty};
+#[cfg(windows)]
+use super::download;
+use super::folder_is_empty;
+#[cfg(windows)]
+use crate::download::DownloadProgress;
 
 #[test]
 fn a_missing_folder_counts_as_empty() {
@@ -10,6 +16,7 @@ fn a_missing_folder_counts_as_empty() {
     assert!(folder_is_empty(&folder));
 }
 
+#[cfg(windows)]
 #[test]
 fn download_refuses_a_folder_that_is_not_empty() {
     let folder = std::env::temp_dir().join(format!(
@@ -23,6 +30,7 @@ fn download_refuses_a_folder_that_is_not_empty() {
     fs::remove_dir_all(folder).unwrap();
 }
 
+#[cfg(windows)]
 #[test]
 #[ignore = "downloads about 100 MB"]
 fn downloads_verifies_and_installs_ffmpeg() {

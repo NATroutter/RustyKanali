@@ -1,7 +1,10 @@
 use super::*;
 use crate::playback::media::Target;
 
+#[cfg(windows)]
 const KEY: &str = r"\\?\usb#vid_391a&pid_1021#display";
+#[cfg(not(windows))]
+const KEY: &str = "usb:1-2:0";
 
 fn round_trip_request(request: &Request) -> Request {
     let mut bytes = Vec::new();

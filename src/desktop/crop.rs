@@ -1,6 +1,6 @@
 use std::io::Cursor;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 
 use eframe::egui::{
     self, Align, Align2, Color32, CursorIcon, FontId, Pos2, Rect, RichText, Sense, Stroke,
@@ -9,8 +9,26 @@ use eframe::egui::{
 
 use crate::playback::{
     media::{self, Target},
-    render::{Crop, Framing, Preview},
+    render::{Clip, Crop, Framing, Preview},
 };
+
+/// Loads the frame at a time in seconds. Runs on a worker thread.
+pub type FrameSource = Arc<dyn Fn(f64) -> Result<image::RgbaImage, String> + Send + Sync>;
+
+/// Shortest clip the trim control allows, in seconds.
+const MIN_CLIP: f64 = 0.1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrimHandle {
+    Start,
+    End,
+}
+
+/// A frame being loaded for the trim control.
+struct FrameRequest {
+    handle: TrimHandle,
+    result: mpsc::Receiver<Result<image::RgbaImage, String>>,
+}
 
 use super::{
     app::view::{ACCENT, BORDER, INSET, MUTED, TEXT, editor_modal, primary, segmented},
@@ -22,14 +40,24 @@ pub struct Source {
     pub recent: Recent,
     pub path: PathBuf,
     pub framing: Framing,
-    pub duration: Option<f64>,
+    pub clip: Clip,
 }
 
 pub struct Editor {
     path: PathBuf,
     target: Target,
+    /// The first frame that plays. The thumbnail shows it.
     preview: Preview,
+    /// The frame on screen when it is not `preview.image`.
+    shown: Option<image::RgbaImage>,
     texture: TextureHandle,
+    /// Start and end in seconds, for videos and GIFs with a known length.
+    trim: Option<(f64, f64)>,
+    trim_drag: Option<TrimHandle>,
+    frames: Option<FrameSource>,
+    frame_request: Option<FrameRequest>,
+    /// The newest frame asked for while another one was loading.
+    queued_frame: Option<(TrimHandle, f64)>,
     crop: Rect,
     fit: bool,
     /// Fills the frame around the media in Fit to frame mode.
@@ -62,11 +90,21 @@ impl Editor {
             texture.aspect_ratio(),
             target.width() as f32 / target.height() as f32,
         );
+        let trim = preview
+            .duration
+            .filter(|duration| preview.animated && *duration > MIN_CLIP)
+            .map(|duration| (0.0, duration));
         Self {
             path,
             target,
             preview,
+            shown: None,
             texture,
+            trim,
+            trim_drag: None,
+            frames: None,
+            frame_request: None,
+            queued_frame: None,
             crop,
             fit: false,
             background,
@@ -75,7 +113,67 @@ impl Editor {
         }
     }
 
+    /// Lets the trim control show the frame at each handle.
+    pub fn with_frames(mut self, frames: FrameSource) -> Self {
+        self.frames = Some(frames);
+        self
+    }
+
+    fn request_frame(&mut self, ctx: &egui::Context, handle: TrimHandle, at: f64) {
+        let Some(frames) = self.frames.clone() else {
+            return;
+        };
+        if self.frame_request.is_some() {
+            self.queued_frame = Some((handle, at));
+            return;
+        }
+        let (send, result) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = send.send(frames(at));
+            ctx.request_repaint();
+        });
+        self.frame_request = Some(FrameRequest { handle, result });
+    }
+
+    /// Shows a frame that finished loading and starts the queued request.
+    fn receive_frame(&mut self, ctx: &egui::Context) {
+        let Some(request) = &self.frame_request else {
+            return;
+        };
+        let handle = request.handle;
+        let result = match request.result.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err("The frame loader stopped.".into()),
+        };
+        self.frame_request = None;
+        match result {
+            Ok(image) if image.dimensions() == self.preview.image.dimensions() => {
+                self.texture.set(
+                    egui::ColorImage::from_rgba_unmultiplied(
+                        [image.width() as usize, image.height() as usize],
+                        &image,
+                    ),
+                    egui::TextureOptions::LINEAR,
+                );
+                if handle == TrimHandle::Start {
+                    self.preview.image = image;
+                    self.shown = None;
+                } else {
+                    self.shown = Some(image);
+                }
+            }
+            Ok(_) => log::warn!("A trim frame had another size than the preview."),
+            Err(error) => log::warn!("Could not load a trim frame. {error}"),
+        }
+        if let Some((handle, at)) = self.queued_frame.take() {
+            self.request_frame(ctx, handle, at);
+        }
+    }
+
     pub fn show(&mut self, ctx: &egui::Context) -> Option<Option<Source>> {
+        self.receive_frame(ctx);
         // Escape leaves color picking before it can close the editor.
         if self.picking
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -84,9 +182,10 @@ impl Editor {
         }
         let modal = editor_modal("crop-editor").show(ctx, |ui| {
             let viewport = ctx.content_rect().size();
+            let trim_height = if self.trim.is_some() { 40.0 } else { 0.0 };
             let available = vec2(
                 (viewport.x - 102.0).clamp(320.0, 780.0),
-                (viewport.y - 232.0).clamp(120.0, 440.0),
+                (viewport.y - 232.0 - trim_height).clamp(120.0, 440.0),
             );
             ui.set_width(available.x);
             ui.horizontal(|ui| {
@@ -131,6 +230,10 @@ impl Editor {
                 });
             });
             self.canvas(ui, available);
+            if self.trim.is_some() {
+                ui.add_space(4.0);
+                self.trim_controls(ui);
+            }
             ui.add_space(2.0);
             ui.allocate_ui_with_layout(
                 vec2(available.x, 36.0),
@@ -286,6 +389,89 @@ impl Editor {
         }
     }
 
+    /// A timeline with handles for the start and the end of the clip.
+    fn trim_controls(&mut self, ui: &mut egui::Ui) {
+        let (Some((start, end)), Some(total)) = (self.trim, self.preview.duration) else {
+            return;
+        };
+        let summary = format!("{} – {} · {}", clock(start), clock(end), clock(end - start));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Trim").color(MUTED));
+            let track_width = (ui.available_width() - 190.0).max(120.0);
+            let (rect, response) =
+                ui.allocate_exact_size(vec2(track_width, 30.0), Sense::click_and_drag());
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Slider, true, format!("Trim {summary}"))
+            });
+            let track = rect.shrink2(vec2(7.0, 0.0));
+            let x_at = |time: f64| track.left() + (time / total) as f32 * track.width();
+            let time_at =
+                |x: f32| f64::from(((x - track.left()) / track.width()).clamp(0.0, 1.0)) * total;
+            if let Some(pointer) = response.interact_pointer_pos() {
+                if response.drag_started() || response.clicked() {
+                    // A drag starts after the pointer moved, so pick the handle
+                    // nearest to where the press began.
+                    let origin = ui
+                        .input(|input| input.pointer.press_origin())
+                        .unwrap_or(pointer);
+                    let to_start = (origin.x - x_at(start)).abs();
+                    let to_end = (origin.x - x_at(end)).abs();
+                    // When both handles meet, the side of the pointer decides.
+                    self.trim_drag = Some(
+                        if to_start < to_end || (to_start == to_end && origin.x < x_at(start)) {
+                            TrimHandle::Start
+                        } else {
+                            TrimHandle::End
+                        },
+                    );
+                }
+                if let Some(handle) = self.trim_drag {
+                    let time = time_at(pointer.x);
+                    let (start, end) = match handle {
+                        TrimHandle::Start => (time.min(end - MIN_CLIP).max(0.0), end),
+                        TrimHandle::End => (start, time.max(start + MIN_CLIP).min(total)),
+                    };
+                    if self.trim != Some((start, end)) {
+                        self.trim = Some((start, end));
+                        let at = if handle == TrimHandle::Start {
+                            start
+                        } else {
+                            // The last frame starts just before the end.
+                            (end - 0.05).max(start)
+                        };
+                        self.request_frame(ui.ctx(), handle, at);
+                    }
+                }
+            }
+            if response.drag_stopped() || response.clicked() {
+                self.trim_drag = None;
+            }
+            if response.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+            }
+
+            let (start, end) = self.trim.unwrap_or((start, end));
+            let painter = ui.painter();
+            let middle = track.center().y;
+            painter.line_segment(
+                [pos2(track.left(), middle), pos2(track.right(), middle)],
+                Stroke::new(4.0_f32, BORDER),
+            );
+            painter.line_segment(
+                [pos2(x_at(start), middle), pos2(x_at(end), middle)],
+                Stroke::new(4.0_f32, ACCENT),
+            );
+            for (handle, time) in [(TrimHandle::Start, start), (TrimHandle::End, end)] {
+                let knob = Rect::from_center_size(pos2(x_at(time), middle), vec2(9.0, 24.0));
+                painter.rect_filled(knob, 3, TEXT);
+                if self.trim_drag == Some(handle) {
+                    painter.rect_stroke(knob, 3, Stroke::new(2.0_f32, ACCENT), StrokeKind::Outside);
+                }
+            }
+            ui.label(RichText::new(&summary).monospace().size(12.0).color(MUTED));
+        });
+    }
+
     fn background_controls(&mut self, ui: &mut egui::Ui) {
         ui.toggle_value(&mut self.picking, "Pick from image")
             .on_hover_text("Click a spot in the image to use its color as the background");
@@ -325,7 +511,7 @@ impl Editor {
 
     /// The preview pixel under `point`, which lies inside the drawn `image`.
     fn sample(&self, image: Rect, point: Pos2) -> [u8; 3] {
-        let pixels = &self.preview.image;
+        let pixels = self.shown.as_ref().unwrap_or(&self.preview.image);
         let at = (point - image.min) / image.size();
         let coordinate = |fraction: f32, size: u32| ((fraction * size as f32) as u32).min(size - 1);
         let [red, green, blue, _] = pixels
@@ -368,9 +554,28 @@ impl Editor {
             },
             path: self.path.clone(),
             framing,
-            duration: self.preview.duration,
+            clip: self.clip(),
         }
     }
+
+    /// The trimmed part, or the whole media when nothing was trimmed.
+    fn clip(&self) -> Clip {
+        let duration = self.preview.duration;
+        let (Some((start, end)), Some(total)) = (self.trim, duration) else {
+            return Clip::whole(duration);
+        };
+        Clip {
+            start: if start > 0.0005 { start } else { 0.0 },
+            end: (end < total - 0.0005).then_some(end),
+            duration,
+        }
+    }
+}
+
+/// Minutes, seconds and tenths, such as 1:05.3.
+fn clock(seconds: f64) -> String {
+    let tenths = (seconds.max(0.0) * 10.0).round() as u64;
+    format!("{}:{:02}.{}", tenths / 600, tenths / 10 % 60, tenths % 10)
 }
 
 const UNIT_RECT: Rect = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
@@ -411,7 +616,7 @@ fn resize(bounds: Rect, crop: Rect, index: usize, delta: Vec2) -> Rect {
     Rect::from_two_pos(anchor, anchor + diagonal * scale)
 }
 
-/// A PNG of the media as it will appear on the display, at most 320 × 160.
+/// A PNG of the media as it will appear on the display, at most 640 × 320.
 fn thumbnail(preview: &Preview, framing: Framing, target: Target) -> Arc<[u8]> {
     // Large enough for the tallest playback slot without upscaling.
     const WIDTH: u32 = 640;
@@ -450,7 +655,12 @@ fn thumbnail(preview: &Preview, framing: Framing, target: Target) -> Arc<[u8]> {
             frame
         }
     };
-    let image = image::DynamicImage::ImageRgba8(image).thumbnail(WIDTH, HEIGHT);
+    // Previews are opaque, so RGB keeps the PNG smaller than RGBA.
+    let image = image::DynamicImage::ImageRgb8(
+        image::DynamicImage::ImageRgba8(image)
+            .thumbnail(WIDTH, HEIGHT)
+            .into_rgb8(),
+    );
     let mut png = Cursor::new(Vec::new());
     if image.write_to(&mut png, image::ImageFormat::Png).is_err() {
         return Arc::from([]);

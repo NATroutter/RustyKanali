@@ -136,24 +136,43 @@ impl Desktop {
     }
 
     fn update_notice(&mut self, ui: &mut Ui) {
-        let Some(version) = &self.update_available else {
+        let Some(release) = &self.update_available else {
             return;
         };
+        let version = release.version.clone();
+        let installable = release.installer.is_some() && super::update::can_install();
         let mut ignore = false;
+        let mut install = false;
         card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(format!("RustyKanali v{version} is available")).strong());
-                ignore = ui.button("Ignore").clicked();
-                if ui.add(primary("Open latest release")).clicked() {
+                let idle = self.update_download.is_none();
+                ignore = ui.add_enabled(idle, egui::Button::new("Ignore")).clicked();
+                if installable {
+                    install = ui
+                        .add_enabled(idle, primary("Install update"))
+                        .on_hover_text(
+                            "Download, verify and install the update, then reopen RustyKanali",
+                        )
+                        .clicked();
+                } else if ui.add(primary("Open latest release")).clicked() {
                     ui.ctx().open_url(egui::OpenUrl::new_tab(concat!(
                         env!("CARGO_PKG_REPOSITORY"),
                         "/releases/latest"
                     )));
                 }
             });
+            if let Some(progress) = &self.update_download {
+                let (label, fraction) = super::update_progress(progress.as_ref());
+                ui.label(RichText::new(label).color(MUTED));
+                show_progress(ui, fraction);
+            }
         });
+        if install {
+            self.download_update();
+        }
         if ignore {
-            match crate::settings::ignore_release(version) {
+            match crate::settings::ignore_release(&version) {
                 Ok(()) => self.update_available = None,
                 Err(error) => self.toasts.push(super::Level::Error, error.to_string()),
             }

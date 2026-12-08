@@ -9,49 +9,29 @@
 //! replaces that file and removes the service when RustyKanali is removed.
 
 pub mod host;
-pub mod ipc;
 pub mod pipe;
-pub mod playback;
 pub mod registry;
 pub mod scm;
 
-use std::ffi::OsStr;
 use std::fs;
 use std::path::PathBuf;
 
 use windows_sys::Win32::System::Services::{SERVICE_START, SERVICE_STOP};
 
 use self::host::{RESTORE_ARGUMENT, START_ARGUMENT};
-use self::ipc::Request;
-use self::scm::State;
+use crate::device::PlaybackStop;
 use crate::error::{Context, Result};
-use crate::windows::usbprint::PlaybackStop;
+use crate::service::ipc::Request;
+use crate::service::{ServiceChange, State};
 
-pub use self::host::dispatch;
+pub use self::host::dispatch as run;
 pub use self::pipe::call;
+pub use self::registry::{preferred_display, save_preferred_display};
+pub use self::scm::{automatic_startup, state};
 
 /// Why a copy outside the install folder cannot install the service.
 pub const NOT_INSTALLED: &str =
     "Install RustyKanali with its installer to use the Windows service.";
-
-/// The process ID of the running service. `Ok(None)` means the service is
-/// not installed or is stopped, so the desktop plays media in its own worker.
-pub fn running_pid() -> Result<Option<u32>> {
-    match scm::state()? {
-        None | Some(State::Stopped) => Ok(None),
-        Some(State::Running { pid }) => Ok(Some(pid)),
-        Some(_) => Err("Wait for the Windows service to finish changing state.".into()),
-    }
-}
-
-/// Stops playback in the service, or in the desktop's worker process when
-/// no service is running.
-pub fn stop_playback() -> Result<()> {
-    match running_pid()? {
-        Some(pid) => call(pid, &Request::Stop)?.into_done(),
-        None => PlaybackStop::request_stop(),
-    }
-}
 
 /// Saves the display for the service to use. Runs elevated when the service
 /// is stopped, because only administrators can write its settings then.
@@ -63,61 +43,6 @@ pub fn set_stopped_preference(key: &str) -> Result<()> {
             registry::save_preferred_display(key).context("Could not save the selected display.")
         }
         _ => Err("The Windows service is unavailable or changing state.".into()),
-    }
-}
-
-/// An elevated change to the service. The desktop runs these in a separate
-/// elevated process with the command name as its argument.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ServiceChange {
-    Install,
-    Uninstall,
-    Start,
-    Stop,
-    Startup(bool),
-}
-
-impl ServiceChange {
-    const ALL: [Self; 6] = [
-        Self::Install,
-        Self::Uninstall,
-        Self::Start,
-        Self::Stop,
-        Self::Startup(true),
-        Self::Startup(false),
-    ];
-
-    pub fn command(self) -> &'static str {
-        match self {
-            Self::Install => "install-service",
-            Self::Uninstall => "uninstall-service",
-            Self::Start => "start-service",
-            Self::Stop => "stop-service",
-            Self::Startup(true) => "service-startup-on",
-            Self::Startup(false) => "service-startup-off",
-        }
-    }
-
-    pub fn parse(command: &OsStr) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|change| command == change.command())
-    }
-
-    /// Whether the command accepts the display to play on.
-    pub fn takes_display(self) -> bool {
-        matches!(self, Self::Install | Self::Start)
-    }
-
-    pub fn success(self) -> &'static str {
-        match self {
-            Self::Install => "Windows service installed.",
-            Self::Uninstall => "Windows service uninstalled.",
-            Self::Start => "Windows service started.",
-            Self::Stop => "Windows service stopped.",
-            Self::Startup(true) => "The service will start with Windows.",
-            Self::Startup(false) => "The service is set to manual startup.",
-        }
     }
 }
 
@@ -139,7 +64,7 @@ pub fn manage(change: ServiceChange, preferred: Option<&str>) -> Result<()> {
 }
 
 /// Where the installer puts the executable.
-fn installed_executable() -> Result<PathBuf> {
+pub fn installed_executable() -> Result<PathBuf> {
     Ok(crate::settings::program_files()
         .context("Could not locate Program Files.")?
         .join("RustyKanali")

@@ -1,26 +1,10 @@
-//! TRYX displays on the Windows USB printer class driver (usbprint.sys).
+//! The USB session with one TRYX display.
 
-use std::io;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::ptr;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION, GENERIC_READ,
-    GENERIC_WRITE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
-};
-use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING};
-use windows_sys::Win32::System::Threading::{
-    CreateEventW, EVENT_MODIFY_STATE, OpenEventW, SYNCHRONIZATION_SYNCHRONIZE, SetEvent,
-    WaitForSingleObject,
-};
-use windows_sys::core::w;
-
-use super::overlapped::{Event, Operation, wait_any};
-use super::{DisplayInterface, Model};
+use super::{DisplayInterface, Model, platform};
 use crate::error::{Context, Error, ErrorKind, Result};
 use crate::playback::media::Format;
 use crate::playback::protocol::{
@@ -32,122 +16,45 @@ const DISCOVERY_BUDGET: Duration = Duration::from_secs(8);
 const MAX_CANDIDATES: usize = 8;
 pub const MAX_DISPLAY_KEY: usize = 370;
 const FRAME_HEADER: usize = 8;
-const READ_SIZE: usize = 16 * 1024;
 /// Received frames waiting for a request. Older frames belong to finished
 /// transactions, so the reader drops new frames instead of blocking the link.
 const FRAME_QUEUE: usize = 256;
-const EMPTY_READ_MIN: Duration = Duration::from_millis(20);
-const EMPTY_READ_MAX: Duration = Duration::from_millis(200);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
-const HANDOFF_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// The keepalive ping, with the body "hello?".
 fn ping_frame() -> Vec<u8> {
     request(0, 0, command::PING, b"\x0a\x06hello?")
 }
 
-/// Signals a standalone playback process to release the display.
-///
-/// The process that holds the USB link owns a named event. Other processes
-/// set it to ask for the link, then wait until the owner closes the event.
-pub struct PlaybackStop(OwnedHandle);
+/// Receives the bytes that a transport reads. Returns false to stop reading.
+pub(crate) type FrameSink = Box<dyn FnMut(Result<&[u8]>) -> bool + Send>;
 
-impl PlaybackStop {
-    const NAME: *const u16 = w!("Local\\RustyKanali-PASE-PlaybackStop");
+/// The bulk endpoints of one opened display interface.
+pub(crate) trait Transport: Send + Sync {
+    /// Writes one frame. Fails when the deadline passes first.
+    fn write(&self, frame: &[u8], deadline: Instant) -> Result<()>;
 
-    pub fn create() -> Result<Self> {
-        Self::try_create()?.ok_or_else(|| {
-            "USB playback is already active. Stop it before opening another file.".into()
-        })
-    }
-
-    fn try_create() -> Result<Option<Self>> {
-        let event = unsafe { CreateEventW(ptr::null(), 1, 0, Self::NAME) };
-        let status = io::Error::last_os_error();
-        if event.is_null() {
-            return Err(Error::from(status).context("Could not create the playback stop event."));
-        }
-        let event = unsafe { OwnedHandle::from_raw_handle(event) };
-        if status.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) {
-            return Ok(None);
-        }
-        Ok(Some(Self(event)))
-    }
-
-    pub fn take_over() -> Result<Self> {
-        if let Some(event) = Self::try_create()? {
-            return Ok(event);
-        }
-        Self::handoff()?;
-        Self::create()
-    }
-
-    /// Asks the current owner to release the display and waits until it has.
-    pub fn handoff() -> Result<()> {
-        if !Self::signal()? {
-            return Ok(());
-        }
-        // The owner drops its USB handle before it closes the event.
-        let deadline = Instant::now() + HANDOFF_TIMEOUT;
-        while Self::open(SYNCHRONIZATION_SYNCHRONIZE)?.is_some() {
-            if Instant::now() >= deadline {
-                return Err("The previous playback worker is still releasing the display.".into());
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        Ok(())
-    }
-
-    pub fn request_stop() -> Result<()> {
-        if Self::signal()? {
-            Ok(())
-        } else {
-            Err("No background playback is running.".into())
-        }
-    }
-
-    pub fn is_active() -> bool {
-        Self::open(SYNCHRONIZATION_SYNCHRONIZE).is_ok_and(|event| event.is_some())
-    }
-
-    fn open(access: u32) -> Result<Option<OwnedHandle>> {
-        let event = unsafe { OpenEventW(access, 0, Self::NAME) };
-        if event.is_null() {
-            let error = io::Error::last_os_error();
-            return if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
-                Ok(None)
-            } else {
-                Err(Error::from(error).context("Could not open the playback stop event."))
-            };
-        }
-        Ok(Some(unsafe { OwnedHandle::from_raw_handle(event) }))
-    }
-
-    fn signal() -> Result<bool> {
-        let Some(event) = Self::open(EVENT_MODIFY_STATE)? else {
-            return Ok(false);
-        };
-        if unsafe { SetEvent(event.as_raw_handle()) } == 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        Ok(true)
-    }
-
-    pub fn requested(&self) -> bool {
-        unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) == WAIT_OBJECT_0 }
-    }
+    /// Keeps a bulk IN read pending until the returned guard drops, and
+    /// passes every completed read to `sink`. Reports an error to `sink`
+    /// once, then stops.
+    ///
+    /// TRYX Panorama firmware can stop responding on USB, and then fail
+    /// enumeration until the power supply is switched off, when the host
+    /// stops polling its bulk IN endpoint. Requests therefore never own the
+    /// read.
+    fn start_reader(self: Arc<Self>, sink: FrameSink) -> Result<Box<dyn Send>>;
 }
 
 type Received = Result<Vec<u8>>;
 
 /// Splits the USB byte stream into TRYX frame payloads.
 #[derive(Default)]
-struct FrameReader {
+pub(crate) struct FrameReader {
     buffer: Vec<u8>,
 }
 
 impl FrameReader {
-    fn push(&mut self, bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
         self.buffer.extend_from_slice(bytes);
         let mut frames = Vec::new();
         while let Some(size) = complete_frame_size(&self.buffer)? {
@@ -173,125 +80,38 @@ fn complete_frame_size(buffer: &[u8]) -> Result<Option<usize>> {
     Ok((buffer.len() >= size).then_some(size))
 }
 
-fn next_empty_read_delay(delay: Duration) -> Duration {
-    (delay * 2).min(EMPTY_READ_MAX)
-}
-
-/// Keeps one bulk IN read pending for as long as the session is open.
-///
-/// TRYX Panorama firmware can stop responding on USB, and then fail
-/// enumeration with Code 43 until the power supply is switched off, when the
-/// host stops polling its bulk IN endpoint. Requests therefore never own the
-/// read. This thread re-arms it right after every completion and hands the
-/// complete frames to the request side.
-struct Reader {
-    stop: Event,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl Reader {
-    fn start(device: &Arc<OwnedHandle>) -> io::Result<(Self, Receiver<Received>)> {
-        let stop = Event::new()?;
-        let signal = stop.try_clone()?;
-        let device = Arc::clone(device);
-        let (frames, received) = mpsc::sync_channel(FRAME_QUEUE);
-        // The operation holds raw handles, so the thread creates its own.
-        let thread = std::thread::Builder::new()
-            .name("tryx-usb-reader".into())
-            .spawn(move || match Operation::new(&device, vec![0; READ_SIZE]) {
-                Ok(input) => read_until_stopped(input, &signal, &frames),
-                Err(error) => {
-                    let error = Error::from(error).context("Could not prepare a USB read.");
-                    log::warn!("{error}");
-                    let _ = frames.try_send(Err(error));
-                }
-            })?;
-        Ok((
-            Self {
-                stop,
-                thread: Some(thread),
-            },
-            received,
-        ))
-    }
-}
-
-impl Drop for Reader {
-    fn drop(&mut self) {
-        self.stop.set();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-fn read_until_stopped(mut input: Operation, stop: &Event, frames: &SyncSender<Received>) {
-    let report = |error: Error| {
-        log::warn!("USB reader stopped. {error}");
-        let _ = frames.try_send(Err(error));
-    };
+/// Turns the reads of a transport into frame payloads for the session.
+fn frame_sink(frames: SyncSender<Received>) -> FrameSink {
     let mut stream = FrameReader::default();
-    let mut empty_delay = EMPTY_READ_MIN;
-    loop {
-        if let Err(error) = input.start_read() {
-            return report(Error::from(error).context("USB read submission failed."));
-        }
-        // Dropping `input` on return cancels the pending read and waits for
-        // the driver to release it.
-        match wait_any(&[input.completion(), stop.handle()], None) {
-            Ok(Some(0)) => {}
-            Ok(_) => return,
-            Err(error) => return report(Error::from(error).context("USB read wait failed.")),
-        }
-        let count = match input.finish(Instant::now()) {
-            Ok(count) => count,
-            Err(error) => return report(Error::from(error).context("USB read failed.")),
+    Box::new(move |read| {
+        let report = |error: Error| {
+            log::warn!("USB reader stopped. {error}");
+            let _ = frames.try_send(Err(error));
+            false
         };
-        if count == 0 {
-            // Some drivers complete an empty read at once. Back off so an
-            // idle link does not spin, but keep reading.
-            if stop.wait(empty_delay) {
-                return;
-            }
-            empty_delay = next_empty_read_delay(empty_delay);
-            continue;
-        }
-        empty_delay = EMPTY_READ_MIN;
-        let payloads = match stream.push(&input.buffer[..count]) {
+        let bytes = match read {
+            Ok(bytes) => bytes,
+            Err(error) => return report(error),
+        };
+        let payloads = match stream.push(bytes) {
             Ok(payloads) => payloads,
             Err(error) => return report(error.context("USB stream is out of sync.")),
         };
         for payload in payloads {
             match frames.try_send(Ok(payload)) {
                 Ok(()) | Err(TrySendError::Full(_)) => {}
-                Err(TrySendError::Disconnected(_)) => return,
+                Err(TrySendError::Disconnected(_)) => return false,
             }
         }
-    }
-}
-
-fn send(output: &mut Operation, deadline: Instant) -> Result<()> {
-    output
-        .start_write()
-        .context("USB write submission failed.")?;
-    let written = output
-        .finish(deadline)
-        .context("USB write did not complete.")?;
-    if written != output.buffer.len() {
-        return Err(format!(
-            "Incomplete USB write ({written} of {} bytes).",
-            output.buffer.len()
-        )
-        .into());
-    }
-    Ok(())
+        true
+    })
 }
 
 pub struct Session {
     // Declared first so the reader stops before the rest of the session drops.
-    _reader: Reader,
+    _reader: Box<dyn Send>,
     frames: Receiver<Received>,
-    device: Arc<OwnedHandle>,
+    transport: Arc<dyn Transport>,
     track: u64,
     pub id: &'static str,
     pub key: String,
@@ -316,32 +136,16 @@ impl Session {
         }))
     }
 
-    fn open_candidate(candidate: Candidate, timeout: Duration) -> Result<Self> {
-        let Candidate { model, path, key } = candidate;
+    fn open_candidate(candidate: DisplayInterface, timeout: Duration) -> Result<Self> {
+        let DisplayInterface {
+            model,
+            key,
+            address,
+        } = candidate;
         // Exclusive access: KANALI or another RustyKanali process must not
         // interleave frames with this session.
-        let handle = unsafe {
-            CreateFileW(
-                path.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                0,
-                ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED,
-                ptr::null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            let error = io::Error::last_os_error();
-            let hint = if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) {
-                " Close KANALI completely if it is running, then retry."
-            } else {
-                ""
-            };
-            return Err(format!("Opening the USB printer interface failed. {error}.{hint}").into());
-        }
-        let device = unsafe { OwnedHandle::from_raw_handle(handle) };
-        let mut session = Self::attach(device, model, key)?;
+        let transport = platform::open(&address)?;
+        let mut session = Self::attach(transport, model, key)?;
         let track = session.next_track();
         let info =
             session.exchange_optional(Query::DeviceInfo.request(track), timeout, |payload| {
@@ -374,9 +178,15 @@ impl Session {
         Ok(session)
     }
 
-    fn attach(device: OwnedHandle, model: &'static Model, key: String) -> Result<Self> {
-        let device = Arc::new(device);
-        let (reader, frames) = Reader::start(&device).context("Could not start the USB reader.")?;
+    pub(crate) fn attach(
+        transport: Arc<dyn Transport>,
+        model: &'static Model,
+        key: String,
+    ) -> Result<Self> {
+        let (sender, frames) = mpsc::sync_channel(FRAME_QUEUE);
+        let reader = Arc::clone(&transport)
+            .start_reader(frame_sink(sender))
+            .context("Could not start the USB reader.")?;
         // Seed transaction numbers from the clock so a new session never
         // matches replies that belong to an earlier one.
         let seed = SystemTime::now()
@@ -386,7 +196,7 @@ impl Session {
         Ok(Self {
             _reader: reader,
             frames,
-            device,
+            transport,
             track: seed.max(1),
             id: model.product_id,
             key,
@@ -422,8 +232,7 @@ impl Session {
     }
 
     pub fn write(&self, frame: Vec<u8>) -> Result<()> {
-        let mut output = Operation::new(&self.device, frame)?;
-        send(&mut output, Instant::now() + QUERY_TIMEOUT)
+        self.transport.write(&frame, Instant::now() + QUERY_TIMEOUT)
     }
 
     /// Waits for the next frame payload. `Ok(None)` means the deadline passed.
@@ -522,8 +331,7 @@ impl Session {
         mut parse: impl FnMut(&[u8]) -> Result<Option<T>, E>,
     ) -> Result<Option<T>> {
         let deadline = Instant::now() + timeout;
-        let mut output = Operation::new(&self.device, frame)?;
-        send(&mut output, deadline)?;
+        self.transport.write(&frame, deadline)?;
         // Frames for earlier transactions can still be queued. Their track
         // numbers differ, so the parser skips them.
         let mut skipped = 0;
@@ -538,30 +346,18 @@ impl Session {
     }
 }
 
-/// A connected interface that may be a TRYX display.
-struct Candidate {
-    model: &'static Model,
-    path: Vec<u16>,
-    key: String,
-}
-
-fn display_candidates(selection: Option<&str>) -> Result<Vec<Candidate>> {
+fn display_candidates(selection: Option<&str>) -> Result<Vec<DisplayInterface>> {
     let interfaces = super::display_interfaces()?;
-    if interfaces.is_empty() && super::usb_diagnostics::descriptor_failed_on_display_port() {
+    if interfaces.is_empty() && platform::descriptor_failed_on_display_port() {
         return Err(super::display_not_identified());
     }
-    let mut candidates: Vec<_> = interfaces
+    let candidates: Vec<_> = interfaces
         .into_iter()
-        .filter_map(|DisplayInterface { model, path }| {
-            let key = String::from_utf16(path.strip_suffix(&[0])?)
-                .ok()?
-                .to_ascii_lowercase();
-            (valid_display_key(&key) && selection.is_none_or(|selected| selected == key))
-                .then_some(Candidate { model, path, key })
+        .filter(|interface| {
+            valid_display_key(&interface.key)
+                && selection.is_none_or(|selected| selected == interface.key)
         })
         .collect();
-    candidates.sort_unstable_by(|a, b| a.key.cmp(&b.key));
-    candidates.dedup_by(|a, b| a.key == b.key);
     if candidates.len() > MAX_CANDIDATES {
         return Err(
             "Too many matching USB interfaces to verify the connected TRYX displays.".into(),
@@ -583,7 +379,7 @@ fn probe_timeout(count: usize) -> Duration {
 
 pub fn valid_display_key(key: &str) -> bool {
     key.len() <= MAX_DISPLAY_KEY
-        && key.starts_with(super::TRYX_INTERFACE_PREFIX)
+        && platform::valid_key(key)
         && !key.contains(['\0', '\t', '\r', '\n', '"'])
 }
 
@@ -591,7 +387,7 @@ pub fn valid_display_key(key: &str) -> bool {
 pub struct VerifiedDisplay {
     /// USB product ID.
     pub id: String,
-    /// Interface path that identifies this display.
+    /// Key of the interface that identifies this display.
     pub key: String,
 }
 
@@ -697,5 +493,5 @@ fn verify_system_reply(model: &Model, track: u64, payload: &[u8]) -> Result<Opti
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/usbprint.rs"]
+#[path = "../../tests/unit/session.rs"]
 mod tests;

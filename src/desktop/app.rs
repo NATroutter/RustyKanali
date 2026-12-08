@@ -6,33 +6,34 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Frame, Label, ProgressBar, RichText, TextureHandle};
 use egui::vec2;
 
+use crate::device::{self, DisplayInterface, DisplayList, Model};
+use crate::download::DownloadProgress;
 use crate::error::{Error, ErrorKind};
 use crate::playback::media::DisplayStatus;
 use crate::playback::{
-    ffmpeg::{self, DownloadProgress},
+    ffmpeg,
     media::{Format, Layout, Target},
     render::{self, Framing},
 };
-use crate::windows::service::ipc::Link;
-use crate::windows::service::scm::{self, State};
-use crate::windows::service::{self, ServiceChange};
-use crate::windows::usbprint::DisplayList;
-use crate::windows::{DisplayInterface, Model};
-use crate::{settings, windows};
+use crate::service::ipc::Link;
+use crate::service::{self, ServiceChange, State};
+use crate::settings;
 
 use super::process_job::ProcessJob;
 use super::tasks::{self, Choice, Event, Events, Work};
 use super::toasts::{Level, Toasts};
 use super::{
     cache::{self, Recent},
-    crop,
+    crop, tray, update,
 };
 
 #[path = "app_view.rs"]
 pub(super) mod view;
+#[cfg(windows)]
+use view::primary;
 use view::{
     ACCENT, AMBER, BORDER, CarouselMotion, GREEN, INSET, MUTED, RecentTile, SURFACE,
-    load_thumbnail, primary, show_progress, status_dot, toggle_switch,
+    load_thumbnail, show_progress, status_dot, toggle_switch,
 };
 
 /// Wait before reading a display again after it did not answer in time.
@@ -165,7 +166,9 @@ pub struct Desktop {
     update_checks: bool,
     update_busy: bool,
     next_update: Instant,
-    update_available: Option<String>,
+    update_available: Option<update::Release>,
+    /// Progress of the update download. Some(None) while connecting.
+    update_download: Option<Option<DownloadProgress>>,
     worker: Sender<Work>,
     work_busy: bool,
     pending: Option<Layout<Choice>>,
@@ -189,11 +192,21 @@ pub struct Desktop {
     background: [u8; 3],
     next_preview: u64,
     playback_status: PlaybackStatus,
+    /// The notification area icon. Absent in tests and when the shell has no
+    /// notification area.
+    tray: Option<tray::Tray>,
+    close_to_tray: bool,
+    /// Set by the tray to bring the window back.
+    show_window: bool,
+    /// Lets the next close request end the app instead of hiding it.
+    quitting: bool,
 }
 
 impl Desktop {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        Self::with_context(&cc.egui_ctx)
+        let mut desktop = Self::with_context(&cc.egui_ctx);
+        desktop.tray = tray::Tray::new(&desktop.events);
+        desktop
     }
 
     fn with_context(ctx: &egui::Context) -> Self {
@@ -252,6 +265,7 @@ impl Desktop {
             update_busy: false,
             next_update: Instant::now(),
             update_available: None,
+            update_download: None,
             worker,
             work_busy: false,
             pending: None,
@@ -276,12 +290,16 @@ impl Desktop {
             background: [0, 0, 0],
             next_preview: 0,
             playback_status: PlaybackStatus::Idle,
+            tray: None,
+            close_to_tray: settings::close_to_tray().unwrap_or(true),
+            show_window: false,
+            quitting: false,
         }
     }
 
     fn refresh(&mut self) {
-        let topology = windows::detected_displays();
-        let service = match scm::state() {
+        let topology = device::detected_displays();
+        let service = match service::state() {
             Ok(None) => ServiceState::Absent,
             Ok(Some(State::Starting)) => ServiceState::Starting,
             Ok(Some(State::Stopping)) => ServiceState::Stopping,
@@ -291,7 +309,7 @@ impl Desktop {
         };
         self.service_autostart = service
             .installed()
-            .then(scm::automatic_startup)
+            .then(service::automatic_startup)
             .and_then(Result::ok);
         if topology != self.device_topology || service != self.service {
             self.standalone_retry = true;
@@ -324,7 +342,7 @@ impl Desktop {
             }
             self.read_display = self.can_control_display();
         }
-        self.standalone_active = windows::usbprint::PlaybackStop::is_active();
+        self.standalone_active = device::PlaybackStop::is_active();
         self.next_refresh = Instant::now() + Duration::from_secs(2);
     }
 
@@ -356,10 +374,10 @@ impl Desktop {
                 .iter()
                 .find(|display| display.key == key)
         {
-            return windows::device_format(&display.id);
+            return device::device_format(&display.id);
         }
         if let Some(display) = &self.display_details {
-            return windows::device_format(&display.usb_id);
+            return device::device_format(&display.usb_id);
         }
         let mut formats = self.devices.as_ref().ok()?.iter().map(|model| model.format);
         let first = formats.next()?;
@@ -397,13 +415,21 @@ impl Desktop {
                 {
                     match result {
                         Ok(preview) => {
-                            dialog.editor = Some(crop::Editor::new(
+                            let animated = preview.animated;
+                            let mut editor = crop::Editor::new(
                                 &self.events.context,
-                                path,
+                                path.clone(),
                                 dialog.target,
                                 preview,
                                 self.background,
-                            ))
+                            );
+                            if animated {
+                                let events = self.events.clone();
+                                editor = editor.with_frames(std::sync::Arc::new(move |at| {
+                                    render::frame(&path, at, |command| events.spawn_owned(command))
+                                }));
+                            }
+                            dialog.editor = Some(editor);
                         }
                         Err(error) => {
                             self.crop = None;
@@ -583,7 +609,7 @@ impl Desktop {
                         Ok(Some(release))
                             if manual
                                 || settings::ignored_release().ok().flatten().as_ref()
-                                    != Some(&release) =>
+                                    != Some(&release.version) =>
                         {
                             self.update_available = Some(release);
                         }
@@ -594,6 +620,17 @@ impl Desktop {
                         Err(error) if manual => self.toasts.push(Level::Error, error),
                         _ => {}
                     }
+                }
+            }
+            Event::UpdateProgress(progress) => {
+                self.update_download = Some(Some(progress));
+            }
+            Event::UpdateDownloaded(result) => {
+                self.update_download = None;
+                match result.and_then(|installer| self.run_installer(&installer)) {
+                    // The installer replaces this executable, so quit.
+                    Ok(()) => self.quit(),
+                    Err(error) => self.toasts.push(Level::Error, error),
                 }
             }
             Event::DownloadDone(result) => {
@@ -626,7 +663,72 @@ impl Desktop {
                     self.toasts.result(result, change.success());
                 }
             }
+            Event::Tray(action) => self.tray_action(action),
         }
+    }
+
+    fn tray_action(&mut self, action: tray::Action) {
+        match action {
+            tray::Action::Open => self.show_window = true,
+            tray::Action::Brightness(level) => {
+                if self.can_control_display() {
+                    self.brightness = Some(level);
+                    self.brightness_write = Some((level, Instant::now()));
+                }
+            }
+            tray::Action::Play(index) => {
+                let layout = self
+                    .tray_recent()
+                    .nth(index)
+                    .map(|tile| tile.layout.clone());
+                if self.can_control_display()
+                    && let Some(layout) = layout
+                {
+                    self.play_recent(layout);
+                }
+            }
+            tray::Action::Quit => self.quit(),
+        }
+    }
+
+    /// Recent media that the tray menu lists, newest first.
+    fn tray_recent(&self) -> impl Iterator<Item = &RecentTile> {
+        let format = self.playback_format();
+        self.recent
+            .iter()
+            .filter(move |tile| tile.layout.items().all(|item| item.target.format == format))
+            .take(tray::RECENT_ITEMS)
+    }
+
+    fn tray_menu(&self) -> tray::Menu {
+        tray::Menu {
+            can_control: self.can_control_display(),
+            brightness: self.brightness,
+            recent: self
+                .tray_recent()
+                .map(|tile| {
+                    tile.layout
+                        .items()
+                        .map(|item| item.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" + ")
+                })
+                .collect(),
+        }
+    }
+
+    /// Hides the window to the tray instead of closing it, when the user
+    /// chose that and the tray icon exists.
+    fn close_to_tray(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        if self.quitting
+            || !self.close_to_tray
+            || self.tray.is_none()
+            || !ctx.input(|input| input.viewport().close_requested())
+        {
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        tray::hide_window(ctx, frame);
     }
 
     fn display_failed(&mut self, error: Error) {
@@ -637,7 +739,7 @@ impl Desktop {
     }
 
     fn update_display_details(&mut self, status: DisplayStatus) {
-        let Some(model) = windows::model(&status.product_id) else {
+        let Some(model) = device::model(&status.product_id) else {
             self.display_error =
                 Some("The playback host returned an unrecognized USB identity.".into());
             return;
@@ -868,14 +970,21 @@ impl Desktop {
     }
 
     fn service_card(&mut self, ui: &mut egui::Ui) {
-        section(ui, "Windows service");
+        // The Linux package installs the unit. Enabling it starts the service
+        // now and at every boot.
+        let (heading, install, uninstall) = if cfg!(windows) {
+            ("Windows service", "Install service", "Uninstall service")
+        } else {
+            ("System service", "Enable service", "Disable service")
+        };
+        section(ui, heading);
         let idle = !self.service_busy && !self.work_busy;
         settings_row(ui, "Installation", |ui| {
             let action = self.service.action();
             let title = match (self.service_busy, action) {
                 (true, _) => "Working…",
-                (_, Some(true)) => "Install service",
-                (_, Some(false)) => "Uninstall service",
+                (_, Some(true)) => install,
+                (_, Some(false)) => uninstall,
                 _ => "Manage service",
             };
             // Only the installed copy can become the service.
@@ -910,34 +1019,42 @@ impl Desktop {
                 self.change_service(change);
             }
         });
-        ui.separator();
-        let label = "Start service with Windows";
-        settings_row(ui, label, |ui| {
-            let on = self.service.installed() && self.service_autostart == Some(true);
-            let enabled = idle && self.service.installed() && self.service_autostart.is_some();
-            if toggle_switch(ui, label, on, enabled) {
-                self.change_service(ServiceChange::Startup(!on));
-            }
-        });
+        // On Linux an enabled service always starts at boot.
+        #[cfg(windows)]
+        {
+            ui.separator();
+            let label = "Start service with Windows";
+            settings_row(ui, label, |ui| {
+                let on = self.service.installed() && self.service_autostart == Some(true);
+                let enabled = idle && self.service.installed() && self.service_autostart.is_some();
+                if toggle_switch(ui, label, on, enabled) {
+                    self.change_service(ServiceChange::Startup(!on));
+                }
+            });
+        }
     }
 
     fn general_card(&mut self, ui: &mut egui::Ui) {
         section(ui, "General");
-        settings_row(ui, "App shortcut", |ui| {
-            if ui
-                .add_enabled(!self.shortcut_busy, egui::Button::new("Create shortcut…"))
-                .clicked()
-                && let Some(directory) = rfd::FileDialog::new()
-                    .set_title("Choose where to create the RustyKanali shortcut")
-                    .pick_folder()
-            {
-                self.shortcut_busy = true;
-                self.events.work(move |events| {
-                    events.send(Event::ShortcutDone(tasks::create_shortcut(directory)));
-                });
-            }
-        });
-        ui.separator();
+        // The Linux package adds the app to the desktop's application menu.
+        #[cfg(windows)]
+        {
+            settings_row(ui, "App shortcut", |ui| {
+                if ui
+                    .add_enabled(!self.shortcut_busy, egui::Button::new("Create shortcut…"))
+                    .clicked()
+                    && let Some(directory) = rfd::FileDialog::new()
+                        .set_title("Choose where to create the RustyKanali shortcut")
+                        .pick_folder()
+                {
+                    self.shortcut_busy = true;
+                    self.events.work(move |events| {
+                        events.send(Event::ShortcutDone(tasks::create_shortcut(directory)));
+                    });
+                }
+            });
+            ui.separator();
+        }
         let label = "Automatic update checks";
         settings_row(ui, label, |ui| {
             if toggle_switch(ui, label, self.update_checks, true) {
@@ -961,6 +1078,17 @@ impl Desktop {
                 .clicked()
             {
                 self.start_update_check(true);
+            }
+        });
+        ui.separator();
+        let label = "Keep running in the tray when closed";
+        settings_row(ui, label, |ui| {
+            if toggle_switch(ui, label, self.close_to_tray, true) {
+                let enabled = !self.close_to_tray;
+                match settings::set_close_to_tray(enabled) {
+                    Ok(()) => self.close_to_tray = enabled,
+                    Err(error) => self.toasts.push(Level::Error, error.to_string()),
+                }
             }
         });
     }
@@ -1157,6 +1285,8 @@ impl Desktop {
             {
                 self.browse_encoder();
             }
+            // Linux distributions package FFmpeg, so only Windows downloads it.
+            #[cfg(windows)]
             if !self.automatic_encoder
                 && let Some(folder) = download_to
                 && ui.add_enabled(idle, primary("Download FFmpeg")).clicked()
@@ -1208,9 +1338,12 @@ impl Desktop {
         let Some(folder) = picker.pick_folder() else {
             return;
         };
-        let executable = [folder.join("ffmpeg.exe"), folder.join("bin/ffmpeg.exe")]
-            .into_iter()
-            .find(|candidate| candidate.is_file());
+        let executable = [
+            folder.join(settings::FFMPEG),
+            folder.join("bin").join(settings::FFMPEG),
+        ]
+        .into_iter()
+        .find(|candidate| candidate.is_file());
         if let Some(executable) = executable {
             let result = settings::set_ffmpeg(&executable).map_err(|error| error.to_string());
             if result.is_ok() {
@@ -1240,6 +1373,42 @@ impl Desktop {
         }
     }
 
+    /// Downloads the installer of the available update.
+    fn download_update(&mut self) {
+        let Some(installer) = self
+            .update_available
+            .as_ref()
+            .and_then(|release| release.installer.clone())
+        else {
+            return;
+        };
+        self.update_download = Some(None);
+        self.events.work(move |events| {
+            let result = update::download(&installer, |progress| {
+                events.send(Event::UpdateProgress(progress))
+            });
+            events.send(Event::UpdateDownloaded(result));
+        });
+    }
+
+    fn run_installer(&self, installer: &std::path::Path) -> crate::error::Result<()> {
+        #[cfg(windows)]
+        return update::install(installer);
+        #[cfg(not(windows))]
+        {
+            let _ = installer;
+            Err("Update RustyKanali with your package manager.".into())
+        }
+    }
+
+    /// Closes the window and ends the app.
+    fn quit(&mut self) {
+        self.quitting = true;
+        self.events
+            .context
+            .send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
     fn start_update_check(&mut self, manual: bool) {
         self.update_busy = true;
         self.next_update = Instant::now() + Duration::from_secs(12 * 60 * 60);
@@ -1250,9 +1419,9 @@ impl Desktop {
     }
 }
 
-fn display_label(displays: &[windows::usbprint::VerifiedDisplay], index: usize) -> String {
+fn display_label(displays: &[device::VerifiedDisplay], index: usize) -> String {
     let display = &displays[index];
-    let model = windows::device_model(&display.id).unwrap_or("TRYX display");
+    let model = device::device_model(&display.id).unwrap_or("TRYX display");
     let id = display.id.to_ascii_uppercase();
     if displays
         .iter()
@@ -1271,9 +1440,13 @@ fn display_label(displays: &[windows::usbprint::VerifiedDisplay], index: usize) 
 }
 
 impl eframe::App for Desktop {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         while let Ok(event) = self.inbox.try_recv() {
             self.event(event);
+        }
+        self.close_to_tray(ctx, frame);
+        if std::mem::take(&mut self.show_window) {
+            tray::show_window(ctx, frame);
         }
         if Instant::now() >= self.next_refresh {
             self.refresh();
@@ -1284,6 +1457,10 @@ impl eframe::App for Desktop {
         self.crop_dialog(ctx);
         self.dispatch();
         self.toasts.show(ctx);
+        let menu = self.tray.is_some().then(|| self.tray_menu());
+        if let (Some(tray), Some(menu)) = (&mut self.tray, menu) {
+            tray.set_menu(&menu);
+        }
     }
 }
 
@@ -1319,6 +1496,30 @@ fn heading(ui: &mut egui::Ui, text: &str) {
 
 fn section(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).size(17.0).strong());
+}
+
+fn update_progress(progress: Option<&DownloadProgress>) -> (String, Option<f32>) {
+    match progress {
+        None => ("Connecting to GitHub…".into(), None),
+        Some(DownloadProgress::Verifying) => ("Verifying the update…".into(), Some(1.0)),
+        Some(DownloadProgress::Transfer {
+            received,
+            total: Some(total),
+        }) => {
+            let fraction = (*received as f32 / *total as f32).min(1.0);
+            (
+                format!("Downloading the update · {:.0}%", fraction * 100.0),
+                Some(fraction),
+            )
+        }
+        Some(DownloadProgress::Transfer { received, .. }) => (
+            format!(
+                "Downloading the update · {:.1} MiB",
+                *received as f64 / 1048576.0
+            ),
+            None,
+        ),
+    }
 }
 
 fn download_progress(progress: Option<&DownloadProgress>) -> (String, Option<f32>) {

@@ -13,9 +13,9 @@
 use std::io::{self, Read, Write};
 use std::sync::Arc;
 
+use crate::device::{self, DisplayList, MAX_DISPLAY_KEY, VerifiedDisplay};
 use crate::error::{Error, ErrorKind, Result};
 use crate::playback::media::{DisplayStatus, Layout, MAX_LAYOUT_PAYLOAD, Prepared};
-use crate::windows::usbprint::{self, DisplayList, MAX_DISPLAY_KEY, VerifiedDisplay};
 
 /// Largest body of any message other than a media upload.
 const MAX_BODY: usize = 64 * 1024;
@@ -139,7 +139,7 @@ impl Request {
                 let mut key = vec![0; size];
                 input.read_exact(&mut key)?;
                 let key = String::from_utf8(key).map_err(|_| invalid("display selection"))?;
-                if !usbprint::valid_display_key(&key) {
+                if !device::valid_display_key(&key) {
                     return Err(invalid("display selection"));
                 }
                 Self::SelectDisplay(key)
@@ -286,7 +286,7 @@ impl Message {
             DONE => Self::Reply(Ok(Response::Done)),
             DISPLAY => {
                 let product_id = body.text()?;
-                if crate::windows::model(&product_id).is_none() {
+                if crate::device::model(&product_id).is_none() {
                     return Err(invalid("USB product ID"));
                 }
                 Self::Reply(Ok(Response::Display(DisplayStatus {
@@ -304,7 +304,7 @@ impl Message {
                 let verified = body.list(|body| {
                     let id = body.text()?;
                     let key = body.text()?;
-                    if crate::windows::model(&id).is_none() || !usbprint::valid_display_key(&key) {
+                    if crate::device::model(&id).is_none() || !device::valid_display_key(&key) {
                         return Err(invalid("verified display"));
                     }
                     Ok(VerifiedDisplay { id, key })
@@ -436,7 +436,7 @@ impl Fields<'_> {
             0 => Ok(None),
             1 => {
                 let key = self.text()?;
-                if !usbprint::valid_display_key(&key) {
+                if !device::valid_display_key(&key) {
                     return Err(invalid("display key"));
                 }
                 Ok(Some(key))
@@ -456,5 +456,5 @@ impl Fields<'_> {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/ipc.rs"]
+#[path = "../../tests/unit/ipc.rs"]
 mod tests;

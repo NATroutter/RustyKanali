@@ -1,0 +1,4 @@
+# Linux package files run on Linux, which needs LF line endings.
+packaging/linux/** text eol=lf
+*.png binary
+*.ico binary

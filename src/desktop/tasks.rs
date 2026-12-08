@@ -1,38 +1,35 @@
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
+#[cfg(windows)]
+use std::ffi::OsString;
 use std::io::{self, BufReader, Read};
+#[cfg(windows)]
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+#[cfg(all(windows, test))]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use eframe::egui;
-use windows_sys::Win32::Foundation::ERROR_CANCELLED;
-use windows_sys::Win32::Networking::WinHttp::{HTTP_STATUS_NOT_FOUND, HTTP_STATUS_OK};
-use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, GetExitCodeProcess, INFINITE, WaitForSingleObject,
-};
-use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 
+use crate::device::{self, DisplayList, PlaybackStop};
+use crate::download::DownloadProgress;
 use crate::error::{Context, Error, ErrorKind, Result};
-use crate::playback::ffmpeg::DownloadProgress;
+use crate::net;
 use crate::playback::media::{DisplayStatus, Layout};
 use crate::playback::render::{self, Preview};
-use crate::windows::service::ipc::{Link, Message, Request, Response};
-use crate::windows::service::scm::{self, State};
-use crate::windows::service::{self, ServiceChange};
-use crate::windows::usbprint::{self, DisplayList, PlaybackStop};
-use crate::windows::{http, wide};
+use crate::process::CommandExt;
+use crate::service::ipc::{Link, Message, Request, Response};
+use crate::service::{self, ServiceChange, State};
 
 use super::{
     cache::{self, Recent},
     crop::Source,
     process_job::ProcessJob,
+    update,
 };
 
 /// How long to wait for the worker's explanation after it stopped reading.
@@ -52,18 +49,25 @@ pub enum Event {
     BrightnessSet(Result<u8>),
     DisplayListDone(u64, Result<DisplayList>),
     DisplaySelected(String, Result<()>),
+    #[cfg_attr(not(windows), allow(dead_code))]
     ShortcutDone(Result<PathBuf>),
     UpdateChecked {
         manual: bool,
-        result: Result<Option<String>>,
+        result: Result<Option<update::Release>>,
     },
+    UpdateProgress(DownloadProgress),
+    /// The verified installer of an update, ready to run.
+    UpdateDownloaded(Result<PathBuf>),
+    #[cfg_attr(not(windows), allow(dead_code))]
     DownloadProgress(DownloadProgress),
+    #[cfg_attr(not(windows), allow(dead_code))]
     DownloadDone(Result<()>),
     FfmpegCheck(Result<()>),
     ServiceDone {
         change: ServiceChange,
         result: Result<()>,
     },
+    Tray(super::tray::Action),
 }
 
 #[derive(Clone)]
@@ -178,17 +182,16 @@ fn prepare_and_apply(layout: &Layout<Choice>, host: &mut Host, events: &Events) 
             return cache::load(item);
         };
         let label = format!("Encoding {}…", item.name);
-        let duration = source.duration;
         events.send(Event::PlaybackProgress(
             label.clone(),
-            duration.map(|_| start),
+            source.clip.length().map(|_| start),
         ));
         let prepared = render::encode(
             &source.path,
             false,
             item.target,
             source.framing,
-            duration,
+            source.clip,
             |command| events.spawn_owned(command),
             |fraction| {
                 let progress = start + 0.85 * fraction / count as f32;
@@ -289,18 +292,22 @@ impl Host {
     }
 
     fn display_list(&mut self, events: &Events) -> Result<DisplayList> {
-        match scm::state()? {
+        match service::state()? {
             Some(State::Running { pid }) => service::call(pid, &Request::ListDisplays)?,
             None => self.standalone_request(&Request::ListDisplays, events)?,
             Some(State::Stopped) => return offline_display_list(events),
-            Some(_) => return Err("Wait for the Windows service to finish changing state.".into()),
+            Some(_) => {
+                return Err(
+                    format!("Wait for the {} to finish changing state.", service::NAME).into(),
+                );
+            }
         }
         .into_displays()
     }
 
     fn select_display(&mut self, key: &str, events: &Events) -> Result<()> {
         let request = Request::SelectDisplay(key.into());
-        match scm::state()? {
+        match service::state()? {
             Some(State::Running { pid }) => service::call(pid, &request)?.into_done()?,
             // The worker saves the choice in the desktop settings itself.
             None => return self.standalone_request(&request, events)?.into_done(),
@@ -309,10 +316,13 @@ impl Host {
                 if !list.verified.iter().any(|display| display.key == key) {
                     return Err("The selected display could not be verified.".into());
                 }
-                let parameters = quoted_argument("select-service-display", OsStr::new(key));
-                elevated_service_change(&parameters)?;
+                elevated_service_change("select-service-display", Some(OsStr::new(key)))?;
             }
-            Some(_) => return Err("Wait for the Windows service to finish changing state.".into()),
+            Some(_) => {
+                return Err(
+                    format!("Wait for the {} to finish changing state.", service::NAME).into(),
+                );
+            }
         }
         crate::settings::set_preferred_display(false, key)
             .context("Could not save the selected display.")
@@ -325,7 +335,7 @@ fn offline_display_list(events: &Events) -> Result<DisplayList> {
     let mut command =
         Command::new(std::env::current_exe().context("Could not locate RustyKanali.")?);
     command
-        .creation_flags(CREATE_NO_WINDOW)
+        .no_window()
         .arg("list-verified-displays")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -353,7 +363,7 @@ impl Standalone {
     fn start(events: &Events) -> io::Result<Self> {
         let mut command = Command::new(std::env::current_exe()?);
         command
-            .creation_flags(CREATE_NO_WINDOW)
+            .no_window()
             .arg("desktop-playback")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -399,19 +409,21 @@ impl Standalone {
     }
 }
 
-/// Asks GitHub for the latest release. Returns its version when it is newer
-/// than this build.
-pub fn check_for_update() -> Result<Option<String>> {
+/// Asks GitHub for the latest release. Returns it when it is newer than this
+/// build.
+pub fn check_for_update() -> Result<Option<update::Release>> {
     /// GitHub release metadata is a few kilobytes.
     const RESPONSE_LIMIT: u64 = 1 << 20;
     #[derive(serde::Deserialize)]
-    struct Release {
+    struct Latest {
         tag_name: String,
+        #[serde(default)]
+        assets: Vec<update::Asset>,
     }
 
     let failed = "Could not check GitHub for updates.";
     // The latest endpoint returns only published, stable releases.
-    let response = http::get(
+    let response = net::get(
         "api.github.com",
         "/repos/NATroutter/RustyKanali/releases/latest",
         "application/vnd.github+json",
@@ -419,14 +431,19 @@ pub fn check_for_update() -> Result<Option<String>> {
     )
     .context(failed)?;
     match response.status() {
-        HTTP_STATUS_OK => {}
+        200 => {}
         // A repository without releases.
-        HTTP_STATUS_NOT_FOUND => return Ok(None),
+        404 => return Ok(None),
         status => return Err(format!("{failed} GitHub answered with HTTP {status}.").into()),
     }
-    let release: Release = serde_json::from_reader(response.take(RESPONSE_LIMIT))
+    let latest: Latest = serde_json::from_reader(response.take(RESPONSE_LIMIT))
         .map_err(|error| format!("{failed} The reply was not understood. {error}"))?;
-    Ok(newer_release(&release.tag_name, env!("CARGO_PKG_VERSION")))
+    Ok(
+        newer_release(&latest.tag_name, env!("CARGO_PKG_VERSION")).map(|version| update::Release {
+            installer: update::find_installer(&version, &latest.assets),
+            version,
+        }),
+    )
 }
 
 fn newer_release(tag: &str, current: &str) -> Option<String> {
@@ -448,43 +465,47 @@ fn newer_release(tag: &str, current: &str) -> Option<String> {
 }
 
 pub fn manage_service(change: ServiceChange) -> Result<()> {
-    let command = change.command();
-    let mut parameters = OsString::from(command);
     // A new service plays on the display that the desktop uses.
-    if change == ServiceChange::Install
-        && let Some(key) = crate::settings::preferred_display(false)
+    let key = if change == ServiceChange::Install {
+        crate::settings::preferred_display(false)
             .context("Could not read the selected display.")?
-        && usbprint::valid_display_key(&key)
-    {
-        parameters = quoted_argument(command, OsStr::new(&key));
-    }
-    elevated_service_change(&parameters)
+            .filter(|key| device::valid_display_key(key))
+    } else {
+        None
+    };
+    elevated_service_change(change.command(), key.as_deref().map(OsStr::new))
 }
 
-fn elevated_service_change(parameters: &OsStr) -> Result<()> {
-    match run_elevated(parameters) {
-        Ok(0) => Ok(()),
-        Ok(code) => Err(format!(
+fn elevated_service_change(command: &str, value: Option<&OsStr>) -> Result<()> {
+    match run_elevated(command, value) {
+        Ok(Elevated::Exited(0)) => Ok(()),
+        Ok(Elevated::Exited(code)) => Err(format!(
             "The service change did not complete (exit code {code}). See the RustyKanali log for details."
         )
         .into()),
-        Err(error) if is_canceled(&error) => {
-            Err(Error::new(ErrorKind::Canceled, "Service change canceled."))
-        }
+        Ok(Elevated::Canceled) => Err(Error::new(ErrorKind::Canceled, "Service change canceled.")),
         Err(error) => Err(error.into()),
     }
 }
 
+/// How an elevated run of this executable ended.
+enum Elevated {
+    Exited(u32),
+    /// The user declined the elevation prompt.
+    Canceled,
+}
+
+#[cfg(windows)]
 pub fn create_shortcut(directory: PathBuf) -> Result<PathBuf> {
     let error = match crate::windows::shortcut::create(&directory) {
         Ok(_) => return Ok(directory),
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            match run_elevated(&shortcut_parameters(&directory)) {
-                Ok(0) => return Ok(directory),
-                Ok(_) => io::Error::other(
+            match run_elevated("create-shortcut", Some(directory.as_os_str())) {
+                Ok(Elevated::Exited(0)) => return Ok(directory),
+                Ok(Elevated::Exited(_)) => io::Error::other(
                     "Windows could not save the shortcut with administrator access.",
                 ),
-                Err(error) if is_canceled(&error) => {
+                Ok(Elevated::Canceled) => {
                     return Err(Error::new(
                         ErrorKind::Canceled,
                         "Shortcut creation canceled.",
@@ -501,15 +522,12 @@ pub fn create_shortcut(directory: PathBuf) -> Result<PathBuf> {
     )))
 }
 
-/// Whether the user declined the Windows elevation prompt.
-fn is_canceled(error: &io::Error) -> bool {
-    error.raw_os_error() == Some(ERROR_CANCELLED as i32)
-}
-
+#[cfg(all(windows, test))]
 fn shortcut_parameters(directory: &Path) -> OsString {
     quoted_argument("create-shortcut", directory.as_os_str())
 }
 
+#[cfg(windows)]
 fn quoted_argument(command: &str, value: &OsStr) -> OsString {
     let value: Vec<u16> = value.encode_wide().collect();
     // Windows paths cannot contain quotes. Double any trailing backslashes
@@ -529,22 +547,43 @@ fn quoted_argument(command: &str, value: &OsStr) -> OsString {
     OsString::from_wide(&arguments)
 }
 
-/// Runs this executable elevated with `parameters` and returns its exit code.
-fn run_elevated(parameters: &OsStr) -> io::Result<u32> {
+/// Runs this executable as administrator with `command` and an optional
+/// `value`, through the Windows elevation prompt.
+#[cfg(windows)]
+fn run_elevated(command: &str, value: Option<&OsStr>) -> io::Result<Elevated> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::ERROR_CANCELLED;
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, INFINITE, WaitForSingleObject,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
+
+    use crate::windows::wide;
+
+    let parameters = match value {
+        Some(value) => quoted_argument(command, value),
+        None => OsString::from(command),
+    };
     let executable = wide(std::env::current_exe()?.as_os_str());
     let verb = wide(OsStr::new("runas"));
-    let parameters = wide(parameters);
+    let parameters = wide(&parameters);
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS,
         lpVerb: verb.as_ptr(),
         lpFile: executable.as_ptr(),
         lpParameters: parameters.as_ptr(),
-        hwnd: ptr::null_mut(),
+        hwnd: std::ptr::null_mut(),
         ..Default::default()
     };
     if unsafe { ShellExecuteExW(&mut info) } == 0 || info.hProcess.is_null() {
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_CANCELLED as i32) {
+            return Ok(Elevated::Canceled);
+        }
+        return Err(error);
     }
     let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
     let mut exit_code = 1;
@@ -554,7 +593,33 @@ fn run_elevated(parameters: &OsStr) -> io::Result<u32> {
             return Err(io::Error::last_os_error());
         }
     }
-    Ok(exit_code)
+    Ok(Elevated::Exited(exit_code))
+}
+
+/// Runs this executable as root with `command` and an optional `value`,
+/// through pkexec and the desktop's polkit prompt.
+#[cfg(target_os = "linux")]
+fn run_elevated(command: &str, value: Option<&OsStr>) -> io::Result<Elevated> {
+    /// pkexec exits with this code when the user dismisses the prompt or
+    /// is not authorized.
+    const NOT_AUTHORIZED: i32 = 126;
+    let status = Command::new("pkexec")
+        .arg(std::env::current_exe()?)
+        .arg(command)
+        .args(value)
+        .stdin(Stdio::null())
+        .status()
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => {
+                io::Error::other("pkexec is missing. Install polkit to change the system service.")
+            }
+            _ => error,
+        })?;
+    Ok(match status.code() {
+        Some(NOT_AUTHORIZED) => Elevated::Canceled,
+        Some(code) => Elevated::Exited(u32::try_from(code).unwrap_or(1)),
+        None => Elevated::Exited(1),
+    })
 }
 
 #[cfg(test)]

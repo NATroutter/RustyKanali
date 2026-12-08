@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=RustyKanali
+GenericName=Cooler display control
+Comment=Play images, GIFs and videos on TRYX cooler displays
+Exec=rustykanali
+Icon=rustykanali
+Terminal=false
+Categories=Utility;HardwareSettings;Settings;
+Keywords=TRYX;cooler;display;LCD;
+StartupWMClass=rustykanali

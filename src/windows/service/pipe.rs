@@ -20,8 +20,8 @@ use windows_sys::Win32::System::Pipes::{
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 
-use super::ipc::{Message, Request, Response};
 use crate::error::{Context, Error, Result};
+use crate::service::ipc::{Message, Request, Response};
 use crate::windows::overlapped::{Event, Operation, wait_any};
 use crate::windows::security::SecurityDescriptor;
 use crate::windows::wide;

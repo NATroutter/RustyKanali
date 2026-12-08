@@ -1,11 +1,11 @@
 //! A last-resort guard against hung USB driver calls.
 //!
-//! Overlapped transfers already time out on their own. Some driver calls,
-//! such as opening a device or cancelling a request, are synchronous and can
-//! block forever when the display firmware hangs. No thread can interrupt
-//! them, so when a guarded call overruns its deadline the process exits.
-//! Windows then closes the device handle, and the service recovery settings
-//! restart the service.
+//! Transfers already time out on their own. Some driver calls, such as
+//! opening a device or cancelling a request, are synchronous and can block
+//! forever when the display firmware hangs. No thread can interrupt them, so
+//! when a guarded call overruns its deadline the process exits. The system
+//! then closes the device handle, and the service manager restarts the
+//! service.
 
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::Duration;
@@ -26,11 +26,12 @@ pub fn watched<T>(seconds: u64, work: impl FnOnce(&Sender<()>) -> T) -> T {
                 Err(RecvTimeoutError::Disconnected) => return,
                 Err(RecvTimeoutError::Timeout) => {
                     log::error!(
-                        "A Windows USB driver call exceeded its {seconds}-second deadline. \
-                         Exiting so Windows can release the device."
+                        "A USB driver call exceeded its {seconds}-second deadline. \
+                         Exiting so the system can release the device."
                     );
-                    eprintln!("Windows USB driver exceeded the {seconds}-second deadline.");
-                    super::service::host::report_stopped_if_stopping();
+                    eprintln!("The USB driver exceeded the {seconds}-second deadline.");
+                    #[cfg(windows)]
+                    crate::windows::service::host::report_stopped_if_stopping();
                     std::process::exit(1);
                 }
             }

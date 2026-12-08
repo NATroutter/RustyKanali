@@ -8,7 +8,9 @@ use std::time::SystemTime;
 use crate::playback::media::{self, Layout, Prepared, Target};
 
 const LIMIT: usize = 24;
-const MAX_THUMBNAIL: usize = 512 * 1024;
+/// Larger than any 640 by 320 RGB PNG, the largest thumbnail the crop dialog
+/// makes.
+const MAX_THUMBNAIL: usize = 1024 * 1024;
 const HEADER_SIZE: usize = 12;
 
 #[derive(Clone)]
