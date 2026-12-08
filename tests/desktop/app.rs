@@ -1456,3 +1456,17 @@ fn fit_mode_picks_the_background_from_the_image() {
         }
     );
 }
+
+#[test]
+fn overlay_push_waits_for_the_edits_to_settle() {
+    let edited = Instant::now();
+    assert!(!overlay_due(None, edited));
+    assert!(!overlay_due(
+        Some(edited),
+        edited + Duration::from_millis(499)
+    ));
+    assert!(overlay_due(
+        Some(edited),
+        edited + Duration::from_millis(500)
+    ));
+}

@@ -14,9 +14,10 @@
   <a href="https://github.com/NATroutter/RustyKanali/releases"><img src="https://img.shields.io/badge/GitHub-Releases-24292F?style=for-the-badge&amp;logo=github" alt="GitHub Releases"></a>
 </p>
 
-RustyKanali finds TRYX displays on USB and plays images, GIFs and videos on them. FFmpeg prepares the media on your PC. The app does not collect PC statistics or telemetry.
+RustyKanali finds TRYX displays on USB and plays images, GIFs and videos on them. FFmpeg prepares the media on your PC. The app has no telemetry. It reads PC statistics only to show them on your local display when you turn on System info, and never sends them anywhere.
 
 - **Full-screen playback**, with separate left and right media on models that support split screen.
+- **System info** with live sensor values, text and a clock over your media, laid out in a drag and drop editor.
 - **Crop, fit and trim** with an interactive preview before encoding.
 - **Recent media** with cached encodes and reusable split presets.
 - **Brightness controls** and live playback progress.
@@ -92,6 +93,36 @@ To remove RustyKanali, run `sudo apt remove rustykanali` or `sudo dnf remove rus
 4. Select a thumbnail or split preset in **Recent media** to play it again.
 
 Processing progress appears at the bottom of the **Display** card. Playback status appears on the left of the top bar and service status on the right. **Settings → Display devices** shows the connected model, USB ID, supported layouts, firmware and device app version when available.
+
+## System info
+
+**System info** puts live text over the media on the display: sensor values such as CPU and GPU temperature, load, clocks, fans and memory, your own text and a clock. It can also add rectangles, ellipses and lines. System info is off by default. While **Show on display** is off, RustyKanali sends nothing to the display and the background service reads no sensors. The page itself reads the sensors for its live preview while it is open.
+
+### The editor
+
+1. Open **System info** and drag a **Sensor**, **Text**, **Clock**, **Rectangle**, **Ellipse** or **Line** from the left column onto the canvas.
+2. Drag an element to move it, or drag its right or bottom edge to resize it. Elements snap to the grid. Hold **Alt** to place them freely. Arrow keys move the selection by one grid step, **Shift** and an arrow key by one pixel.
+3. Set the sensor, text, font, colors, background and position in the right column. **Ctrl+Z** and **Ctrl+Y** undo and redo, **Ctrl+D** duplicates and **Delete** removes the selection.
+4. Turn on **Show on display** and choose how often the values update in **Update every**.
+
+The display firmware draws the text, so text changes appear within one update. Shapes are part of the media. After you change shapes, select **Apply to media** in the banner. RustyKanali encodes the shapes into the media that plays now. When nothing from RustyKanali plays, it shows the shapes on a black background. **Discard** returns to the shapes on the display. **Import** and **Export** save a layout as a JSON file.
+
+### Sensors on Windows
+
+On Windows, RustyKanali reads the sensors from [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor). RustyKanali does not ship it. Install it once:
+
+1. Download the latest release from [LibreHardwareMonitor releases](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases), extract it and run `LibreHardwareMonitor.exe` as administrator.
+2. Select **Options → Remote Web Server → Run**. The default port is 8085. To change it, select **Options → Remote Web Server → Port**.
+3. To keep the sensors available after a restart, turn on **Options → Run On Windows Startup** and **Options → Start Minimized**.
+4. In RustyKanali, open **System info**, select empty canvas and find **Sensor address** in the **Layout** section. The default is `http://127.0.0.1:8085/data.json`. If you changed the port, enter the new one, for example `http://127.0.0.1:8785/data.json`, and select **Test**.
+
+The address must point to this PC (`localhost` or a loopback address such as `127.0.0.1`). RustyKanali reads the web server on this PC only, so LibreHardwareMonitor needs no firewall access from other PCs. If the page shows that no sensors are available, check that LibreHardwareMonitor runs and that its web server is on.
+
+The CPU temperature needs the [PawnIO](https://pawnio.eu) driver, which current LibreHardwareMonitor versions use. If **CPU temperature** has no value, install PawnIO and restart LibreHardwareMonitor.
+
+### Sensors on Linux
+
+On Linux, RustyKanali reads the sensors itself, without root: hwmon and thermal zones for temperatures, fans and power, `/proc` for load and memory, amdgpu sysfs for AMD graphics. NVIDIA graphics need the NVML library (`libnvidia-ml.so.1`) that the proprietary NVIDIA driver installs. Run `sensors-detect` from `lm-sensors` if a CPU temperature is missing.
 
 ## The tray icon
 
@@ -227,4 +258,4 @@ A GIF uploaded through the desktop and an MP4 uploaded through the CLI passed Fi
 
 ## Credits
 
-RustyKanali is an independent implementation by [NATroutter](https://github.com/NATroutter). It uses [FFmpeg](https://ffmpeg.org/) to prepare media and the [TRYX Linux GUI wire schema](https://github.com/DXVSI/Tryx-Linux-GUI/tree/production/protocol/wire-v1) as a USB protocol reference.
+RustyKanali is an independent implementation by [NATroutter](https://github.com/NATroutter). It uses [FFmpeg](https://ffmpeg.org/) to prepare media and the [TRYX Linux GUI wire schema](https://github.com/DXVSI/Tryx-Linux-GUI/tree/production/protocol/wire-v1) as a USB protocol reference. On Windows, System info reads sensors from [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor). The licenses of the fonts and libraries built into RustyKanali are in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

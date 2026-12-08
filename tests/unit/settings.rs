@@ -118,6 +118,54 @@ fn unknown_and_missing_fields_are_tolerated() {
 }
 
 #[test]
+fn system_info_defaults_disabled() {
+    let folder = scratch_folder("system-info");
+    let settings = load(&folder).unwrap();
+    assert!(!settings.system_info.enabled);
+    assert_eq!(settings.system_info.interval_seconds, 2);
+    assert!(settings.system_info.layouts.is_empty());
+}
+
+#[test]
+fn overlay_file_round_trips() {
+    use crate::overlay::model::Layout;
+    use crate::overlay::model::tests::sensor;
+    use crate::service::ipc::OverlayConfig;
+    let folder = scratch_folder("overlay");
+    assert_eq!(super::overlay_at(&folder).unwrap(), None);
+    let config = OverlayConfig {
+        enabled: true,
+        interval_seconds: 5,
+        sensor_source: crate::sensors::DEFAULT_SOURCE.into(),
+        layout: Layout {
+            texts: vec![sensor(1, "cpu.load")],
+            shapes: Vec::new(),
+        },
+    };
+    super::set_overlay_at(&folder, &config).unwrap();
+    assert_eq!(super::overlay_at(&folder).unwrap(), Some(config));
+    // A damaged file counts as no overlay.
+    fs::write(folder.join(super::OVERLAY_FILE), b"{ broken").unwrap();
+    assert_eq!(super::overlay_at(&folder).unwrap(), None);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn old_settings_file_without_system_info_still_loads() {
+    let folder = scratch_folder("no-system-info");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join(SETTINGS_FILE), br#"{ "update-checks": false }"#).unwrap();
+    let settings = load(&folder).unwrap();
+    assert!(!settings.update_checks);
+    assert!(!settings.system_info.enabled);
+    update(&folder, |settings| settings.system_info.enabled = true).unwrap();
+    let settings = load(&folder).unwrap();
+    assert!(settings.system_info.enabled);
+    assert!(!settings.update_checks);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn concurrent_changes_are_not_lost() {
     let folder = scratch_folder("concurrent");
     std::thread::scope(|scope| {

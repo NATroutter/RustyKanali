@@ -19,10 +19,16 @@ use crate::device::{self, DisplayList, PlaybackStop};
 use crate::download::DownloadProgress;
 use crate::error::{Context, Error, ErrorKind, Result};
 use crate::net;
+use crate::overlay::{
+    self,
+    model::{ShapeElement, format_key},
+};
 use crate::playback::media::{DisplayStatus, Layout};
+use crate::playback::media::{Format, Prepared};
 use crate::playback::render::{self, Preview};
 use crate::process::CommandExt;
-use crate::service::ipc::{Link, Message, Request, Response};
+use crate::sensors::Sensor;
+use crate::service::ipc::{Link, Message, OverlayConfig, Request, Response};
 use crate::service::{self, ServiceChange, State};
 
 use super::{
@@ -49,6 +55,10 @@ pub enum Event {
     BrightnessSet(Result<u8>),
     DisplayListDone(u64, Result<DisplayList>),
     DisplaySelected(String, Result<()>),
+    OverlaySet(Result<()>),
+    /// Shapes over black went to a display of the format, with their hash.
+    BakeDone(Format, Result<u64>),
+    SensorsListed(Result<Vec<Sensor>>),
     #[cfg_attr(not(windows), allow(dead_code))]
     ShortcutDone(Result<PathBuf>),
     UpdateChecked {
@@ -88,6 +98,8 @@ impl Choice {
 pub struct Applied {
     pub layout: Layout<Recent>,
     pub cache_error: Option<String>,
+    /// The shapes hash baked into the applied media, if any.
+    pub baked: Option<u64>,
 }
 
 pub enum Work {
@@ -96,6 +108,10 @@ pub enum Work {
     SetBrightness(u8),
     ListDisplays(u64),
     SelectDisplay(String),
+    SetOverlay(OverlayConfig),
+    /// Shows the saved shapes of the format over black, when no media from
+    /// RustyKanali plays.
+    Bake(Format),
 }
 
 #[derive(Clone)]
@@ -133,8 +149,13 @@ pub fn playback_worker(events: &Events) -> Sender<Work> {
         while let Ok(work) = receive.recv() {
             let event = match work {
                 Work::Apply(layout) => {
-                    let result = prepare_and_apply(&layout, &mut host, &events);
-                    cache::trim();
+                    let format = layout
+                        .items()
+                        .next()
+                        .map(|item| item.recent().target.format);
+                    let shapes = format.and_then(saved_shapes);
+                    let result = prepare_and_apply(&layout, shapes.as_ref(), &mut host, &events);
+                    cache::trim(shapes.as_ref().map(|shapes| shapes.hash));
                     match result {
                         Err(error) if error.kind().display_unavailable() => {
                             Event::PlaybackDeferred(layout, error)
@@ -157,6 +178,13 @@ pub fn playback_worker(events: &Events) -> Sender<Work> {
                     let result = host.select_display(&key, &events);
                     Event::DisplaySelected(key, result)
                 }
+                Work::SetOverlay(config) => Event::OverlaySet(
+                    host.request(Request::SetOverlay(config), &events)
+                        .and_then(Response::into_done),
+                ),
+                Work::Bake(format) => {
+                    Event::BakeDone(format, apply_over_black(format, &mut host, &events))
+                }
             };
             events.send(event);
         }
@@ -164,7 +192,150 @@ pub fn playback_worker(events: &Events) -> Sender<Work> {
     send
 }
 
-fn prepare_and_apply(layout: &Layout<Choice>, host: &mut Host, events: &Events) -> Result<Applied> {
+/// Shapes to bake into the media of one display format.
+struct Shapes {
+    shapes: Vec<ShapeElement>,
+    hash: u64,
+}
+
+/// The saved shapes of `format` while System info is on.
+fn saved_shapes(format: Format) -> Option<Shapes> {
+    let info = crate::settings::system_info()
+        .inspect_err(|error| log::warn!("Could not read the system info settings. {error}"))
+        .ok()?;
+    let layout = info.layouts.get(format_key(format))?;
+    (info.enabled && !layout.shapes.is_empty()).then(|| Shapes {
+        shapes: layout.shapes.clone(),
+        hash: layout.shapes_hash(),
+    })
+}
+
+/// Bakes `shapes` into every item of `base`. Reuses baked media from the
+/// cache and caches new bakes.
+fn bake_layout(
+    base: &Layout<Prepared>,
+    shapes: &Shapes,
+    events: &Events,
+) -> Result<Layout<Prepared>> {
+    let Some(first) = base.items().next() else {
+        return Err("There is no media to add shapes to.".into());
+    };
+    let (width, height) = first.target().format.dimensions();
+    // Split media shows one half of the same full-display picture per side.
+    let picture = overlay::shapes::render(&shapes.shapes, width, height);
+    let count = base.items().count();
+    let mut index = 0;
+    let baked = base.as_ref().try_map(|item| {
+        let id = cache::bake_id(item.id(), shapes.hash);
+        let side = index;
+        index += 1;
+        if let Ok(baked) = cache::load_baked(id, item.target()) {
+            return Ok::<_, Error>(baked);
+        }
+        let part = match (base, side) {
+            (Layout::Full(_), _) => picture.clone(),
+            (Layout::Split(..), side) => overlay::shapes::crop_half(&picture, side == 1),
+        };
+        let folder = crate::settings::media_cache().context("Could not open the media cache.")?;
+        std::fs::create_dir_all(&folder).context("Could not open the media cache.")?;
+        let png = folder.join(format!(
+            "{:032x}.shapes.png",
+            crate::playback::media::new_id()
+        ));
+        std::fs::write(&png, overlay::shapes::to_png(&part))
+            .context("Could not prepare the shapes.")?;
+        let label = String::from("Rendering shapes…");
+        let start = side as f32 / count as f32;
+        events.send(Event::PlaybackProgress(label.clone(), Some(start)));
+        let result = render::bake(
+            item,
+            &png,
+            |command| events.spawn_owned(command),
+            |fraction| {
+                let progress = start + fraction / count as f32;
+                events.send(Event::PlaybackProgress(label.clone(), Some(progress)));
+            },
+        );
+        let _ = std::fs::remove_file(&png);
+        let baked = result?.with_id(id);
+        if let Err(error) = cache::stage_baked(id, &baked) {
+            log::warn!("Could not cache the media with shapes. {error}");
+        }
+        Ok(baked)
+    })?;
+    Ok(baked)
+}
+
+/// The shapes drawn over an opaque black picture of the display size.
+fn shapes_over_black(shapes: &[ShapeElement], (width, height): (u32, u32)) -> image::RgbaImage {
+    let pixmap = overlay::shapes::render(shapes, width, height);
+    let mut picture = image::RgbaImage::from_pixel(width, height, image::Rgba([0, 0, 0, 255]));
+    if let Some(layer) = image::RgbaImage::from_raw(
+        width,
+        height,
+        overlay::shapes::to_rgba_unpremultiplied(&pixmap),
+    ) {
+        image::imageops::overlay(&mut picture, &layer, 0, 0);
+    }
+    // Blending can round the alpha to 254. The picture is a video frame, so
+    // keep every pixel opaque.
+    for pixel in picture.pixels_mut() {
+        pixel.0[3] = 255;
+    }
+    picture
+}
+
+/// Encodes the saved shapes of `format` over black and plays the result.
+/// Returns the shapes hash.
+fn apply_over_black(format: Format, host: &mut Host, events: &Events) -> Result<u64> {
+    let shapes = saved_shapes(format).ok_or("There are no shapes to apply.")?;
+    events.send(Event::PlaybackProgress("Rendering shapes…".into(), None));
+    let picture = shapes_over_black(&shapes.shapes, format.dimensions());
+    let folder = crate::settings::media_cache().context("Could not open the media cache.")?;
+    std::fs::create_dir_all(&folder).context("Could not open the media cache.")?;
+    let still = folder.join(format!(
+        "{:032x}.shapes.png",
+        crate::playback::media::new_id()
+    ));
+    picture
+        .save(&still)
+        .map_err(|error| format!("Could not prepare the shapes. {error}"))?;
+    let label = String::from("Encoding shapes…");
+    let encoded = render::encode(
+        &still,
+        true,
+        crate::playback::media::Target {
+            format,
+            half: false,
+        },
+        render::Framing::FIT_ON_BLACK,
+        render::Clip::whole(Some(60.0)),
+        |command| events.spawn_owned(command),
+        |fraction| events.send(Event::PlaybackProgress(label.clone(), Some(fraction))),
+    );
+    let _ = std::fs::remove_file(&still);
+    let prepared = encoded?.with_id(crate::playback::media::new_id());
+    events.send(Event::PlaybackProgress(
+        "Applying media to the display…".into(),
+        None,
+    ));
+    host.request(
+        Request::Apply {
+            layout: Arc::new(Layout::Full(prepared)),
+            keep: true,
+        },
+        events,
+    )?
+    .into_done()?;
+    Ok(shapes.hash)
+}
+
+fn prepare_and_apply(
+    layout: &Layout<Choice>,
+    shapes: Option<&Shapes>,
+    host: &mut Host,
+    events: &Events,
+) -> Result<Applied> {
     let count = layout.items().count();
     let mut index = 0;
     let prepared = layout.as_ref().try_map(|choice| {
@@ -204,14 +375,23 @@ fn prepare_and_apply(layout: &Layout<Choice>, host: &mut Host, events: &Events) 
         }
         Ok(prepared)
     })?;
+    // The cache keeps the media without shapes. Only the display gets the
+    // baked copy.
+    let baked = shapes
+        .map(|shapes| bake_layout(&prepared, shapes, events))
+        .transpose()?;
     events.send(Event::PlaybackProgress(
         "Applying media to the display…".into(),
         None,
     ));
     let prepared = Arc::new(prepared);
+    let shown = match baked {
+        Some(baked) => Arc::new(baked),
+        None => Arc::clone(&prepared),
+    };
     host.request(
         Request::Apply {
-            layout: Arc::clone(&prepared),
+            layout: shown,
             keep: true,
         },
         events,
@@ -241,6 +421,7 @@ fn prepare_and_apply(layout: &Layout<Choice>, host: &mut Host, events: &Events) 
     Ok(Applied {
         layout,
         cache_error,
+        baked: shapes.map(|shapes| shapes.hash),
     })
 }
 
@@ -256,7 +437,10 @@ impl Host {
         let Some(pid) = service::running_pid()? else {
             return self.standalone_request(&request, events);
         };
-        if matches!(request, Request::Apply { .. } | Request::SetBrightness(_)) {
+        if matches!(
+            request,
+            Request::Apply { .. } | Request::SetBrightness(_) | Request::SetOverlay(_)
+        ) {
             // A worker started before the service was installed must release
             // the display before the service can write to it.
             PlaybackStop::handoff()?;

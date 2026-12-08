@@ -30,7 +30,7 @@ const INSTALLED_EXECUTABLE: &str = "/usr/bin/rustykanali";
 /// The state folder that systemd creates for the unit.
 const STATE_DIRECTORY: &str = "/var/lib/rustykanali";
 /// The version suffix changes whenever the message encoding changes.
-const SOCKET: &str = "/run/rustykanali/playback.v3.sock";
+const SOCKET: &str = "/run/rustykanali/playback.v4.sock";
 /// Time for a client to send a whole request, media included.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Time for a client to read the reply and acknowledge it.

@@ -251,12 +251,17 @@ impl Session {
     /// Holds the link and pings the display until `stopped` returns true or
     /// the optional duration ends. `heartbeat` runs on every cycle so a
     /// watchdog can tell a busy link from a hung driver.
+    ///
+    /// `tick` runs once at the start and again whenever the instant it
+    /// returned passes. `None` means no further tick. It must return
+    /// quickly, because the watchdog only sees heartbeats between ticks.
     pub fn keepalive(
         &mut self,
         seconds: Option<u32>,
         pause_seconds: u32,
         mut stopped: impl FnMut() -> bool,
         mut heartbeat: impl FnMut(),
+        mut tick: impl FnMut(&Session) -> Result<Option<Instant>>,
     ) -> Result<()> {
         use crate::playback::media;
         if self.ping.is_none() {
@@ -275,12 +280,13 @@ impl Session {
         }
         let mut sent = 0_u64;
         let mut paused = false;
+        let mut next_tick = tick(self)?;
         while close.is_none_or(|close| Instant::now() < close) && !stopped() {
             heartbeat();
             let now = Instant::now();
-            let mut tick = now + KEEPALIVE_INTERVAL;
+            let mut ping_at = now + KEEPALIVE_INTERVAL;
             if stop.is_none_or(|stop| now < stop) {
-                tick = stop.map_or(tick, |stop| tick.min(stop));
+                ping_at = stop.map_or(ping_at, |stop| ping_at.min(stop));
                 if ping {
                     self.write(frame.clone())
                         .context("Keepalive ping write failed.")?;
@@ -292,14 +298,28 @@ impl Session {
                 );
                 paused = true;
             }
-            let tick = close.map_or(tick, |close| tick.min(close));
-            while let Some(payload) = self.receive(tick).context("Keepalive read failed.")? {
-                if !crate::playback::protocol::check_periodic_response(&payload)? {
-                    if self.format != Format::Turris {
-                        return Err("The display reported an error during keepalive.".into());
+            let ping_at = close.map_or(ping_at, |close| ping_at.min(close));
+            // Waiting on receive keeps the bulk IN read pending between ticks.
+            loop {
+                let deadline = next_tick.map_or(ping_at, |at| at.min(ping_at));
+                while let Some(payload) =
+                    self.receive(deadline).context("Keepalive read failed.")?
+                {
+                    if !crate::playback::protocol::check_periodic_response(&payload)? {
+                        if self.format != Format::Turris {
+                            return Err("The display reported an error during keepalive.".into());
+                        }
+                        ping = false;
+                        self.ping = Some(false);
                     }
-                    ping = false;
-                    self.ping = Some(false);
+                }
+                let now = Instant::now();
+                if next_tick.is_some_and(|at| now >= at) {
+                    next_tick = tick(self)?;
+                    heartbeat();
+                }
+                if now >= ping_at {
+                    break;
                 }
             }
         }

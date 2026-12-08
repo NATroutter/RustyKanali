@@ -12,6 +12,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::overlay::model::SystemInfo;
+use crate::service::ipc::OverlayConfig;
+
 /// The name of the FFmpeg executable.
 #[cfg(windows)]
 pub const FFMPEG: &str = "ffmpeg.exe";
@@ -21,8 +24,10 @@ pub const FFMPEG: &str = "ffmpeg";
 const SETTINGS_FILE: &str = "settings.json";
 /// Held while a process reads, changes and writes the settings file.
 const LOCK_FILE: &str = "settings.lock";
+/// The overlay that the playback service restores after it starts.
+const OVERLAY_FILE: &str = "overlay.json";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 struct Settings {
     /// Use the FFmpeg on PATH instead of `ffmpeg_path`.
@@ -37,6 +42,8 @@ struct Settings {
     preferred_display: Option<String>,
     /// Whether closing the window hides it to the tray.
     close_to_tray: bool,
+    /// The live system info overlay of the desktop.
+    system_info: SystemInfo,
 }
 
 impl Default for Settings {
@@ -49,6 +56,7 @@ impl Default for Settings {
             service_playback: false,
             preferred_display: None,
             close_to_tray: true,
+            system_info: SystemInfo::default(),
         }
     }
 }
@@ -185,7 +193,7 @@ mod legacy {
             ignored_release: read("ignored-release")?,
             service_playback: read("service-playback")?.as_deref() == Some("on"),
             preferred_display: read("preferred-display")?,
-            close_to_tray: true,
+            ..Settings::default()
         })
     }
 
@@ -314,6 +322,51 @@ pub fn service_playback() -> io::Result<bool> {
 
 pub fn set_service_playback(enabled: bool) -> io::Result<()> {
     change(|settings| settings.service_playback = enabled)
+}
+
+pub fn system_info() -> io::Result<SystemInfo> {
+    let mut value = current()?.system_info;
+    value.sanitize();
+    Ok(value)
+}
+
+pub fn set_system_info(value: &SystemInfo) -> io::Result<()> {
+    change(|settings| settings.system_info = value.clone())
+}
+
+/// The overlay that the playback host keeps, from the host's own data
+/// folder. `None` when there is none or the file is damaged.
+pub fn overlay() -> io::Result<Option<OverlayConfig>> {
+    overlay_at(&directory()?)
+}
+
+pub fn set_overlay(config: &OverlayConfig) -> io::Result<()> {
+    set_overlay_at(&directory()?, config)
+}
+
+fn overlay_at(directory: &Path) -> io::Result<Option<OverlayConfig>> {
+    let bytes = match fs::read(directory.join(OVERLAY_FILE)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let config = serde_json::from_slice::<OverlayConfig>(&bytes)
+        .map_err(|error| error.to_string())
+        .and_then(OverlayConfig::checked);
+    match config {
+        Ok(config) => Ok(Some(config)),
+        Err(error) => {
+            log::warn!("The saved overlay is damaged and was ignored. {error}");
+            Ok(None)
+        }
+    }
+}
+
+fn set_overlay_at(directory: &Path, config: &OverlayConfig) -> io::Result<()> {
+    fs::create_dir_all(directory)?;
+    let mut contents = serde_json::to_vec_pretty(config)?;
+    contents.push(b'\n');
+    replace_file(directory, OVERLAY_FILE, &contents)
 }
 
 /// The display chosen for playback. The service runs under another account

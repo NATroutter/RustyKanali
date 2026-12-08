@@ -2,6 +2,7 @@ mod app;
 mod cache;
 mod crop;
 mod process_job;
+mod system_info;
 mod tasks;
 mod toasts;
 mod tray;

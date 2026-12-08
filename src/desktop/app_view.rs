@@ -1,4 +1,10 @@
 use crate::error::ErrorKind;
+use crate::overlay::text::Values;
+
+use super::super::system_info::page::ApplyState;
+
+/// How long "Shapes applied to the display." stays.
+const SHAPES_APPLIED_NOTICE: Duration = Duration::from_secs(4);
 use eframe::egui::{
     self, Align, Align2, Color32, CursorIcon, FontId, Frame, Image, Pos2, Rect, Response, RichText,
     ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2, pos2, vec2,
@@ -13,21 +19,57 @@ pub(in crate::desktop) const ACCENT: Color32 = Color32::from_rgb(244, 83, 91);
 pub(in crate::desktop) const SURFACE: Color32 = Color32::from_rgb(26, 28, 35);
 pub(in crate::desktop) const BORDER: Color32 = Color32::from_rgb(40, 43, 53);
 pub(in crate::desktop) const MUTED: Color32 = Color32::from_rgb(157, 164, 178);
-pub(super) const GREEN: Color32 = Color32::from_rgb(87, 211, 153);
-pub(super) const AMBER: Color32 = Color32::from_rgb(241, 179, 97);
+pub(in crate::desktop) const GREEN: Color32 = Color32::from_rgb(87, 211, 153);
+pub(in crate::desktop) const AMBER: Color32 = Color32::from_rgb(241, 179, 97);
 const NAV: Color32 = Color32::from_rgb(16, 17, 22);
-const CANVAS: Color32 = Color32::from_rgb(20, 22, 28);
+pub(in crate::desktop) const CANVAS: Color32 = Color32::from_rgb(20, 22, 28);
 pub(in crate::desktop) const INSET: Color32 = Color32::from_rgb(19, 21, 27);
 pub(in crate::desktop) const TEXT: Color32 = Color32::from_rgb(245, 246, 249);
-const HOVER: Color32 = Color32::from_rgb(34, 37, 46);
-const SELECTED: Color32 = Color32::from_rgb(43, 28, 35);
+pub(in crate::desktop) const HOVER: Color32 = Color32::from_rgb(34, 37, 46);
+pub(in crate::desktop) const SELECTED: Color32 = Color32::from_rgb(43, 28, 35);
 const RED_BUTTON: Color32 = Color32::from_rgb(167, 40, 52);
 /// Space between a media slot's border and its preview.
 const SLOT_PADDING: f32 = 5.0;
 /// Media slots taller than this are narrowed to keep their shape.
 const MAX_SLOT_HEIGHT: f32 = 320.0;
 
+/// The fonts the display firmware has, so the editor preview matches it.
+const FIRMWARE_FONTS: [(&str, &[u8]); 4] = [
+    (
+        "roboto-regular",
+        include_bytes!("../../assets/fonts/Roboto-Regular.ttf"),
+    ),
+    (
+        "roboto-bold",
+        include_bytes!("../../assets/fonts/Roboto-Bold.ttf"),
+    ),
+    (
+        "roboto-medium",
+        include_bytes!("../../assets/fonts/Roboto-Medium.ttf"),
+    ),
+    (
+        "roboto-light",
+        include_bytes!("../../assets/fonts/Roboto-Light.ttf"),
+    ),
+];
+
+/// Adds each firmware font as a named family next to the default fonts.
+fn register_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    for (name, bytes) in FIRMWARE_FONTS {
+        fonts.font_data.insert(
+            name.to_owned(),
+            std::sync::Arc::new(egui::FontData::from_static(bytes)),
+        );
+        fonts
+            .families
+            .insert(egui::FontFamily::Name(name.into()), vec![name.to_owned()]);
+    }
+    ctx.set_fonts(fonts);
+}
+
 pub(super) fn configure_style(ctx: &egui::Context) {
+    register_fonts(ctx);
     let mut visuals = egui::Visuals::dark();
     visuals.override_text_color = Some(TEXT);
     visuals.panel_fill = CANVAS;
@@ -85,7 +127,11 @@ impl Desktop {
                     }
                 });
                 ui.add_space(24.0);
-                for (page, label) in [(Page::Playback, "Playback"), (Page::Settings, "Settings")] {
+                for (page, label) in [
+                    (Page::Playback, "Playback"),
+                    (Page::SystemInfo, "System info"),
+                    (Page::Settings, "Settings"),
+                ] {
                     if nav_item(ui, page, label, self.page == page).clicked() {
                         self.page = page;
                     }
@@ -114,7 +160,12 @@ impl Desktop {
                         Frame::new()
                             .inner_margin(egui::Margin::symmetric(30, 24))
                             .show(ui, |ui| {
-                                let width = ui.available_width().min(1040.0);
+                                // The editor uses the whole width for its canvas.
+                                let width = if self.page == Page::SystemInfo {
+                                    ui.available_width()
+                                } else {
+                                    ui.available_width().min(1040.0)
+                                };
                                 ui.with_layout(egui::Layout::top_down(Align::Center), |ui| {
                                     ui.allocate_ui_with_layout(
                                         vec2(width, 0.0),
@@ -124,6 +175,7 @@ impl Desktop {
                                             self.update_notice(ui);
                                             match self.page {
                                                 Page::Playback => self.playback_page(ui),
+                                                Page::SystemInfo => self.system_info_page(ui),
                                                 Page::Settings => self.settings_page(ui),
                                                 Page::About => self.about_page(ui),
                                             }
@@ -133,6 +185,103 @@ impl Desktop {
                             });
                     });
             });
+    }
+
+    fn system_info_page(&mut self, ui: &mut Ui) {
+        let format = self.playback_format();
+        if format != self.editor_format {
+            // Undo steps belong to the layout of the previous format.
+            self.editor.forget();
+            self.editor_format = format;
+        }
+        let display_name = self
+            .devices
+            .as_ref()
+            .ok()
+            .and_then(|models| models.iter().find(|model| model.format == format))
+            .map_or_else(|| format_name(format), |model| model.name);
+        let live = self.sensors_error.is_none() && !self.sensors.is_empty();
+        let values = if self.editor.preview_live && !self.readings.is_empty() {
+            Values::Live(&self.readings)
+        } else {
+            Values::Placeholder
+        };
+        // The thumbnail of the active full screen media. Split media has two
+        // pictures, so the canvas stays plain for it.
+        let background = match &self.active {
+            Some(Layout::Full(active)) => {
+                self.recent
+                    .iter()
+                    .find_map(|tile| match (&tile.layout, &tile.images) {
+                        (Layout::Full(item), Layout::Full(Some(texture)))
+                            if item.id == active.id =>
+                        {
+                            Some(texture)
+                        }
+                        _ => None,
+                    })
+            }
+            _ => None,
+        };
+        let apply = if self.shapes_applying {
+            match &self.playback_status {
+                PlaybackStatus::Working(message, fraction) => {
+                    ApplyState::Working(message.clone(), *fraction)
+                }
+                _ => ApplyState::Working("Waiting for the display…".into(), None),
+            }
+        } else if let Some(applied) = self.shapes_applied
+            && applied.elapsed() < SHAPES_APPLIED_NOTICE
+        {
+            ui.ctx()
+                .request_repaint_after(SHAPES_APPLIED_NOTICE.saturating_sub(applied.elapsed()));
+            ApplyState::Applied
+        } else {
+            ApplyState::Idle
+        };
+        let text_status = if !self.system_info.enabled {
+            Ok("Text off".to_owned())
+        } else if let Some(error) = &self.overlay_error {
+            Err(format!("Text not sent: {error}"))
+        } else if !self.can_control_display() {
+            Err("Text not sent: no display is connected".to_owned())
+        } else if self.overlay_push || self.overlay_dirty.is_some() {
+            Ok("Sending text…".to_owned())
+        } else {
+            Ok("Text sent".to_owned())
+        };
+        let playing = self.active.is_some();
+        let outcome = super::super::system_info::page::show(
+            ui,
+            super::super::system_info::page::PageState {
+                info: &mut self.system_info,
+                editor: &mut self.editor,
+                format,
+                display_name,
+                live,
+                background,
+                values,
+                sensors: &self.sensors,
+                sensors_error: self.sensors_error.as_deref(),
+                playing,
+                apply,
+                text_status,
+            },
+        );
+        if outcome.apply_shapes {
+            self.apply_shapes();
+        }
+        if outcome.changed {
+            self.overlay_dirty = Some(Instant::now());
+        }
+        if outcome.test_source {
+            // Read the new address on the next update.
+            self.next_sensors = Instant::now();
+            ui.ctx().request_repaint();
+        }
+        for error in outcome.errors {
+            self.toasts.push(super::Level::Error, error);
+        }
     }
 
     fn update_notice(&mut self, ui: &mut Ui) {
@@ -576,7 +725,7 @@ impl Desktop {
     }
 }
 
-pub(super) fn toggle_switch(ui: &mut Ui, label: &str, on: bool, enabled: bool) -> bool {
+pub(in crate::desktop) fn toggle_switch(ui: &mut Ui, label: &str, on: bool, enabled: bool) -> bool {
     ui.add_enabled_ui(enabled, |ui| {
         let (_, row) = ui.allocate_space(vec2(44.0, 36.0));
         let switch = Rect::from_center_size(row.center(), vec2(44.0, 24.0));
@@ -699,6 +848,17 @@ fn media_picker_icon(ui: &Ui, center: Pos2, radius: f32) {
     ));
 }
 
+/// A display name for a format when no display of it is connected.
+fn format_name(format: crate::playback::media::Format) -> &'static str {
+    use crate::playback::media::Format;
+    match format {
+        Format::Panorama => "PANORAMA",
+        Format::Stage => "STAGE",
+        Format::Holo => "HOLO",
+        Format::Turris => "TURRIS",
+    }
+}
+
 fn nav_item(ui: &mut Ui, page: Page, label: &str, selected: bool) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 43.0), Sense::click());
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
@@ -729,6 +889,18 @@ fn nav_item(ui: &mut Ui, page: Page, label: &str, selected: bool) -> Response {
                 icon_color,
                 Stroke::NONE,
             ));
+        }
+        Page::SystemInfo => {
+            for (x, height) in [(-5.0, 6.0), (0.0, 12.0), (5.0, 9.0)] {
+                p.rect_filled(
+                    Rect::from_min_max(
+                        icon + vec2(x - 1.5, 7.0 - height),
+                        icon + vec2(x + 1.5, 7.0),
+                    ),
+                    1,
+                    icon_color,
+                );
+            }
         }
         Page::Settings => {
             for (y, x) in [(-5.0, 2.5), (0.0, -2.5), (5.0, 2.5)] {
@@ -1081,7 +1253,7 @@ fn paint_photo(ui: &Ui, rect: Rect, texture: &TextureHandle, cover: bool) {
         .paint_at(ui, display);
 }
 
-pub(super) fn status_dot(ui: &mut Ui, color: Color32, text: &str) {
+pub(in crate::desktop) fn status_dot(ui: &mut Ui, color: Color32, text: &str) {
     ui.horizontal(|ui| {
         let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
         ui.painter().circle_filled(dot.center(), 3.5, color);

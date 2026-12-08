@@ -7,7 +7,8 @@
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::time::Duration;
 
-use super::ipc::{Link, Request, Response};
+use super::ipc::{Link, OverlayConfig, Request, Response};
+use super::overlay::Overlay;
 use crate::device::{self, Session};
 use crate::error::{Context, Result};
 use crate::playback::media::{self, Layout, Prepared};
@@ -71,6 +72,7 @@ pub fn run(
         }
 
         if let Some(session) = playback.session.as_mut() {
+            let overlay = &mut playback.overlay;
             let result = watchdog::watched(KEEPALIVE_DEADLINE, |heartbeat| {
                 session.keepalive(
                     None,
@@ -87,10 +89,12 @@ pub fn run(
                     || {
                         let _ = heartbeat.send(());
                     },
+                    |session| overlay.tick(session),
                 )
             });
             if let Err(error) = result {
                 playback.session = None;
+                playback.overlay.forget_display();
                 playback.reconnecting = true;
                 playback.link(Link::Retrying(error.to_string()));
             }
@@ -100,10 +104,10 @@ pub fn run(
             continue;
         }
         // After a request that left nothing playing, try to resume at once.
-        if handled_job && playback.resume && playback.session.is_none() {
+        if handled_job && playback.wants_session() && playback.session.is_none() {
             continue;
         }
-        let delay = if playback.resume {
+        let delay = if playback.wants_session() {
             RESUME_POLL
         } else {
             IDLE_POLL
@@ -126,6 +130,8 @@ struct Playback<L> {
     resume: bool,
     /// Whether the loop already reported that it is retrying.
     reconnecting: bool,
+    /// The live overlay. It keeps the session open while it is active.
+    overlay: Overlay,
     report_link: L,
 }
 
@@ -148,8 +154,14 @@ impl<L: Fn(&Link)> Playback<L> {
                 .context("Could not read the selected display."),
             resume,
             reconnecting: false,
+            overlay: Overlay::load(host.is_service()),
             report_link,
         }
+    }
+
+    /// Whether the loop should hold a session.
+    fn wants_session(&self) -> bool {
+        self.resume || self.overlay.active()
     }
 
     fn handle(&mut self, request: Request, reply: SyncSender<Result<Response>>) {
@@ -168,6 +180,7 @@ impl<L: Fn(&Link)> Playback<L> {
             Request::SelectDisplay(key) => self.select_display(key).map(|()| Response::Done),
             Request::Restore => self.restore().map(|()| Response::Done),
             Request::Stop => self.stop().map(|()| Response::Done),
+            Request::SetOverlay(config) => self.set_overlay(config).map(|()| Response::Done),
         };
         // The requester may have given up waiting.
         let _ = reply.send(result);
@@ -190,10 +203,49 @@ impl<L: Fn(&Link)> Playback<L> {
         log::info!("Media applied (keep playing: {keep}).");
         self.resume = keep;
         self.reconnecting = false;
-        if !keep {
-            self.session = None;
+        if keep || self.overlay.active() {
+            // The media activation cleared the overlay.
+            self.show_overlay();
+        } else {
+            self.release();
         }
         self.save_resume(keep)
+    }
+
+    /// Replaces the overlay and shows or removes it on the held display.
+    /// Without a held display the loop opens one when the overlay needs it.
+    fn set_overlay(&mut self, config: OverlayConfig) -> Result<()> {
+        self.overlay.set(config, self.host.is_service())?;
+        let Some(session) = self.session.as_mut() else {
+            return Ok(());
+        };
+        let overlay = &mut self.overlay;
+        if overlay.active() {
+            return watchdog::deadline(DISPLAY_DEADLINE, || overlay.show(session));
+        }
+        watchdog::deadline(DISPLAY_DEADLINE, || overlay.hide(session))?;
+        if !self.resume {
+            self.release();
+        }
+        Ok(())
+    }
+
+    /// Sends the overlay layout to the held display. A failure is logged
+    /// and does not fail the media request.
+    fn show_overlay(&mut self) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let overlay = &mut self.overlay;
+        if let Err(error) = watchdog::deadline(DISPLAY_DEADLINE, || overlay.show(session)) {
+            log::warn!("Could not show the overlay. {error}");
+        }
+    }
+
+    /// Closes the held session.
+    fn release(&mut self) {
+        self.session = None;
+        self.overlay.forget_display();
     }
 
     /// Runs `work` on the held session, or on a session opened for it.
@@ -241,7 +293,7 @@ impl<L: Fn(&Link)> Playback<L> {
         log::info!("Selected display {key}.");
         self.selected = Ok(Some(key));
         if !held {
-            self.session = None;
+            self.release();
             self.resume = true;
             self.reconnecting = false;
         }
@@ -249,13 +301,17 @@ impl<L: Fn(&Link)> Playback<L> {
     }
 
     fn restore(&mut self) -> Result<()> {
+        let playing = self.resume && self.session.is_some();
         self.resume = true;
         self.save_resume(true)?;
+        if playing {
+            return Ok(());
+        }
         if self.session.is_none() && device::count_display_interfaces()? == 0 {
             // The restore stays pending until a display connects.
             return Ok(());
         }
-        self.resume = restore_session(&mut self.session, selected_key(&self.selected)?)?;
+        self.resume = self.restore_session(true)?;
         self.reconnecting = false;
         if !self.resume {
             self.save_resume(false)?;
@@ -266,29 +322,33 @@ impl<L: Fn(&Link)> Playback<L> {
     fn stop(&mut self) -> Result<()> {
         self.resume = false;
         self.reconnecting = false;
-        self.session = None;
+        if !self.overlay.active() {
+            self.release();
+        }
         log::info!("Playback stopped.");
         self.save_resume(false)
     }
 
-    /// Restores playback when it should resume and a display is connected.
+    /// Opens the display when playback should resume or the overlay is on.
     fn try_resume(&mut self) {
-        if !self.resume
+        if !self.wants_session()
             || self.session.is_some()
             || !device::count_display_interfaces().is_ok_and(|count| count > 0)
         {
             return;
         }
-        let restored = selected_key(&self.selected)
-            .and_then(|selected| restore_session(&mut self.session, selected));
-        match restored {
+        match self.restore_session(self.resume) {
             Ok(restored) => {
                 self.resume = restored;
                 self.reconnecting = false;
                 if restored && let Err(error) = self.save_resume(true) {
                     log::warn!("{error}");
                 }
-                self.link(if restored { Link::Ready } else { Link::Idle });
+                self.link(if self.session.is_some() {
+                    Link::Ready
+                } else {
+                    Link::Idle
+                });
             }
             // Report the first failure only. The loop keeps retrying.
             Err(error) if !self.reconnecting => {
@@ -297,6 +357,31 @@ impl<L: Fn(&Link)> Playback<L> {
             }
             Err(_) => {}
         }
+    }
+
+    /// Uses the held session or opens the display. Restarts the last media
+    /// when `media` is true, then shows the overlay. The session stays open
+    /// while media plays or the overlay is on. Returns whether media plays.
+    fn restore_session(&mut self, media: bool) -> Result<bool> {
+        let selected = selected_key(&self.selected)?;
+        let (held, overlay) = (&mut self.session, &self.overlay);
+        let result = watchdog::deadline(DISPLAY_DEADLINE, || -> Result<bool> {
+            let mut session = match held.take() {
+                Some(session) => session,
+                None => Session::open_selected(selected)?,
+            };
+            let restored = media && media::resume(&mut session)?;
+            if restored || overlay.active() {
+                *held = Some(session);
+            }
+            Ok(restored)
+        });
+        if self.session.is_none() {
+            self.overlay.forget_display();
+        }
+        let restored = result?;
+        self.show_overlay();
+        Ok(restored)
     }
 
     /// Remembers in the service whether media plays, so playback resumes
@@ -323,13 +408,4 @@ fn selected_key(selected: &Result<Option<String>>) -> Result<Option<&str>> {
         .as_ref()
         .map(Option::as_deref)
         .map_err(Clone::clone)
-}
-
-/// Opens the display and restores the last media if `session` is empty.
-/// Returns whether media plays.
-fn restore_session(session: &mut Option<Session>, selected: Option<&str>) -> Result<bool> {
-    if session.is_none() {
-        *session = watchdog::deadline(DISPLAY_DEADLINE, || media::resume(selected))?;
-    }
-    Ok(session.is_some())
 }

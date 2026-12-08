@@ -100,6 +100,64 @@ fn every_reply_and_link_message_round_trips() {
     )));
 }
 
+fn overlay_config() -> OverlayConfig {
+    use crate::overlay::model::tests::{sensor, text};
+    use crate::overlay::model::{ClockFormat, TextKind};
+    OverlayConfig {
+        enabled: true,
+        interval_seconds: 2,
+        sensor_source: "http://127.0.0.1:8785/data.json".into(),
+        layout: OverlayLayout {
+            texts: vec![
+                sensor(1, "cpu.temperature"),
+                text(
+                    2,
+                    TextKind::Clock {
+                        format: ClockFormat::Time24,
+                    },
+                ),
+            ],
+            shapes: Vec::new(),
+        },
+    }
+}
+
+#[test]
+fn set_overlay_round_trips() {
+    let config = overlay_config();
+    match round_trip_request(&Request::SetOverlay(config.clone())) {
+        Request::SetOverlay(decoded) => assert_eq!(decoded, config),
+        other => panic!("decoded {}", other.name()),
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn remote_sensor_sources_are_rejected() {
+    let mut config = overlay_config();
+    config.sensor_source = "https://example.com/data.json".into();
+    let mut bytes = Vec::new();
+    Request::SetOverlay(config).write_to(&mut bytes).unwrap();
+    assert!(Request::read_from(bytes.as_slice()).is_err());
+}
+
+#[test]
+fn oversized_overlay_is_rejected() {
+    let size = (MAX_BODY as u32 + 1).to_le_bytes();
+    let mut bytes = vec![request_tag::SET_OVERLAY];
+    bytes.extend(size);
+    bytes.resize(bytes.len() + MAX_BODY + 1, b' ');
+    assert!(Request::read_from(bytes.as_slice()).is_err());
+    // Invalid JSON and layouts over the limits are rejected too.
+    let mut bytes = vec![request_tag::SET_OVERLAY, 1, 0, 0, 0, b'{'];
+    assert!(Request::read_from(bytes.as_slice()).is_err());
+    let mut config = overlay_config();
+    config.layout.texts = vec![config.layout.texts[0].clone(); 65];
+    bytes.clear();
+    Request::SetOverlay(config).write_to(&mut bytes).unwrap();
+    assert!(Request::read_from(bytes.as_slice()).is_err());
+}
+
 #[test]
 fn replies_with_unknown_displays_or_trailing_bytes_are_rejected() {
     let mut bytes = Vec::new();

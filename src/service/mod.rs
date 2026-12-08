@@ -7,6 +7,7 @@
 //! [`playback`] and speak the messages in [`ipc`].
 
 pub mod ipc;
+mod overlay;
 pub mod playback;
 
 use std::ffi::OsStr;

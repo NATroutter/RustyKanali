@@ -11,6 +11,11 @@ pub mod command {
     /// Applies the stored configuration. Its optional acknowledgement uses
     /// the WRITE_CONFIG reply number.
     pub const ACTIVATE: u64 = 201;
+    /// Sets the firmware's text overlay. It shares its number with
+    /// [`ACTIVATE`]: an empty body clears the overlay.
+    pub const OVERLAY_LAYOUT: u64 = 201;
+    /// Changes the texts of overlay labels. Sent without a header.
+    pub const METRIC_BATCH: u64 = 300;
     pub const TRANSFER_BEGIN: u64 = 400;
     pub const TRANSFER_DATA: u64 = 401;
     pub const TRANSFER_END: u64 = 402;
@@ -135,20 +140,29 @@ pub fn put_integer(out: &mut Vec<u8>, number: u64, value: u64) {
     put_varint(out, value);
 }
 
+/// The error code of an overlay layout reply when a label names a font that
+/// the display lacks. The firmware skips that label and draws the rest.
+pub const MISSING_FONT: u64 = 1;
+
+/// Whether a frame that arrives during keepalive reports success. A late
+/// overlay reply with a missing font warning counts as success.
 pub fn check_periodic_response(payload: &[u8]) -> Result<bool, String> {
-    let mut accepted = true;
+    let mut code = 0;
+    let mut overlay_ack = false;
     fields(payload, |number, value| {
         if number == 2 {
             fields(value.bytes()?, |field, value| {
-                if field == 1 && value.integer()? != 0 {
-                    accepted = false;
+                if field == 1 {
+                    code = code.max(value.integer()?);
                 }
                 Ok(())
             })?;
+        } else if number == command::reply(command::WRITE_CONFIG) {
+            overlay_ack = true;
         }
         Ok(())
     })?;
-    Ok(accepted)
+    Ok(code == 0 || (code == MISSING_FONT && overlay_ack))
 }
 
 #[derive(Default, Debug)]
@@ -275,6 +289,26 @@ pub fn put_message(out: &mut Vec<u8>, number: u64, message: &[u8]) {
     put_varint(out, number << 3 | 2);
     put_varint(out, message.len() as u64);
     out.extend(message);
+}
+
+/// Writes a protobuf `sint32` field with zigzag encoding.
+pub fn put_sint(out: &mut Vec<u8>, number: u64, value: i32) {
+    put_integer(
+        out,
+        number,
+        u64::from(((value << 1) ^ (value >> 31)) as u32),
+    );
+}
+
+/// A frame without the header field. The firmware takes text updates (300)
+/// this way and sends no reply.
+pub fn headerless(command: u64, body: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    put_message(&mut payload, command, body);
+    let mut frame = b"TRYX".to_vec();
+    frame.extend((payload.len() as u32).to_le_bytes());
+    frame.extend(payload);
+    frame
 }
 
 fn take<'a>(input: &mut &'a [u8], size: usize) -> Result<&'a [u8], String> {

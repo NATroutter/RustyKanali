@@ -31,3 +31,38 @@ fn recent_split_profile_contains_both_cached_sides_in_order() {
     fs::remove_file(marker).unwrap();
     fs::remove_dir(directory).unwrap();
 }
+
+#[test]
+fn bake_id_changes_with_shapes() {
+    assert_eq!(bake_id(1, 10), bake_id(1, 10));
+    assert_ne!(bake_id(1, 10), bake_id(1, 11));
+}
+
+#[test]
+fn bake_id_changes_with_base() {
+    assert_ne!(bake_id(1, 10), bake_id(2, 10));
+    assert_ne!(bake_id(1, 10), 1);
+}
+
+#[test]
+fn baked_files_are_not_recent() {
+    let directory =
+        std::env::temp_dir().join(format!("rustykanali-baked-{:032x}", media::new_id()));
+    fs::create_dir(&directory).unwrap();
+    let mut file = File::create(directory.join(format!("{:032x}.media", 1_u128))).unwrap();
+    file.write_all(&[b'R', b'K', b'M', 1, 0, 0]).unwrap();
+    file.write_all(&4_u16.to_le_bytes()).unwrap();
+    file.write_all(&0_u32.to_le_bytes()).unwrap();
+    file.write_all(b"Full").unwrap();
+    file.write_all(&[0, 0, 1, 1]).unwrap();
+    drop(file);
+    let baked = Prepared::new(0, Target::FULL, vec![0, 0, 0, 1, 0x65, 0x88]).unwrap();
+    let id = bake_id(1, 10);
+    stage_baked_at(&directory, id, &baked).unwrap();
+
+    assert_eq!(recent_at(&directory).len(), 1);
+    let loaded = load_baked_at(&directory, id, Target::FULL).unwrap();
+    assert_eq!(loaded.wire(), baked.wire());
+    assert!(load_baked_at(&directory, id, Target::HALF).is_err());
+    fs::remove_dir_all(directory).unwrap();
+}

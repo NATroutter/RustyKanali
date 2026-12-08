@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -9,17 +10,20 @@ use egui::vec2;
 use crate::device::{self, DisplayInterface, DisplayList, Model};
 use crate::download::DownloadProgress;
 use crate::error::{Error, ErrorKind};
+use crate::overlay::model::{SystemInfo, format_key};
 use crate::playback::media::DisplayStatus;
 use crate::playback::{
     ffmpeg,
     media::{Format, Layout, Target},
     render::{self, Framing},
 };
-use crate::service::ipc::Link;
+use crate::sensors::{Reader, Reading, Sensor};
+use crate::service::ipc::{Link, OverlayConfig};
 use crate::service::{self, ServiceChange, State};
 use crate::settings;
 
 use super::process_job::ProcessJob;
+use super::system_info::editor::Editor;
 use super::tasks::{self, Choice, Event, Events, Work};
 use super::toasts::{Level, Toasts};
 use super::{
@@ -38,10 +42,19 @@ use view::{
 
 /// Wait before reading a display again after it did not answer in time.
 const DISPLAY_READ_RETRY: Duration = Duration::from_secs(5);
+/// Quiet time after the last overlay edit before the overlay is saved and
+/// sent to the display.
+const OVERLAY_SETTLE: Duration = Duration::from_millis(500);
+
+/// Whether the overlay edits have settled long enough to send them.
+fn overlay_due(dirty: Option<Instant>, now: Instant) -> bool {
+    dirty.is_some_and(|edited| now.saturating_duration_since(edited) >= OVERLAY_SETTLE)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Playback,
+    SystemInfo,
     Settings,
     About,
 }
@@ -200,6 +213,29 @@ pub struct Desktop {
     show_window: bool,
     /// Lets the next close request end the app instead of hiding it.
     quitting: bool,
+    system_info: SystemInfo,
+    /// When the overlay was last edited and not yet saved.
+    overlay_dirty: Option<Instant>,
+    /// Whether the overlay waits to be sent to the playback host.
+    overlay_push: bool,
+    overlay_error: Option<String>,
+    /// Whether a page shows live sensor values and needs the sensor list.
+    sensors_wanted: bool,
+    sensors: Vec<Sensor>,
+    sensors_error: Option<String>,
+    sensors_busy: bool,
+    next_sensors: Instant,
+    /// The latest value of each sensor in `sensors`, by id.
+    readings: HashMap<String, Reading>,
+    editor: Editor,
+    /// The display format whose layout the editor history belongs to.
+    editor_format: Format,
+    /// Shapes over black wait for the worker, for a display of this format.
+    bake_pending: Option<Format>,
+    /// "Apply to media" runs.
+    shapes_applying: bool,
+    /// When "Apply to media" last finished.
+    shapes_applied: Option<Instant>,
 }
 
 impl Desktop {
@@ -235,6 +271,10 @@ impl Desktop {
             .as_ref()
             .and_then(|path| path.parent().map(PathBuf::from))
             .or_else(|| settings::default_install_folder().ok());
+        let system_info = settings::system_info().unwrap_or_else(|error| {
+            log::warn!("Could not read the system info settings. {error}");
+            SystemInfo::default()
+        });
         Self {
             logo,
             page: Page::Playback,
@@ -294,6 +334,131 @@ impl Desktop {
             close_to_tray: settings::close_to_tray().unwrap_or(true),
             show_window: false,
             quitting: false,
+            overlay_push: system_info.enabled,
+            system_info,
+            overlay_dirty: None,
+            overlay_error: None,
+            sensors_wanted: false,
+            sensors: Vec::new(),
+            sensors_error: None,
+            sensors_busy: false,
+            next_sensors: Instant::now(),
+            readings: HashMap::new(),
+            editor: Editor::default(),
+            editor_format: Format::Panorama,
+            bake_pending: None,
+            shapes_applying: false,
+            shapes_applied: None,
+        }
+    }
+
+    /// Remembers which shapes the media on a display of `format` carries.
+    /// `None` means media without shapes.
+    fn remember_bake(&mut self, format: Format, hash: Option<u64>) {
+        let key = format_key(format);
+        let previous = match hash {
+            Some(hash) => self.system_info.baked_hashes.insert(key.into(), hash),
+            None => self.system_info.baked_hashes.remove(key),
+        };
+        if previous != hash
+            && let Err(error) = settings::set_system_info(&self.system_info)
+        {
+            log::warn!("Could not save the system info settings. {error}");
+        }
+    }
+
+    /// Bakes the saved shapes into the media on the display. Without media
+    /// from RustyKanali the shapes go over black.
+    fn apply_shapes(&mut self) {
+        // The worker reads the saved layout.
+        self.overlay_dirty = None;
+        if let Err(error) = settings::set_system_info(&self.system_info) {
+            self.toasts.push(
+                Level::Error,
+                format!("Could not save the system info settings. {error}"),
+            );
+            return;
+        }
+        self.push_overlay();
+        let format = self.playback_format();
+        self.shapes_applied = None;
+        let replay = self
+            .active
+            .clone()
+            .filter(|active| active.items().all(|item| item.target.format == format));
+        if let Some(active) = replay {
+            self.play_recent(active);
+        }
+        if self.pending.is_some() {
+            self.shapes_applying = true;
+            return;
+        }
+        let no_shapes = self
+            .system_info
+            .layouts
+            .get(format_key(format))
+            .is_none_or(|layout| layout.shapes.is_empty());
+        if no_shapes {
+            // Nothing to bake and no media to restore.
+            self.remember_bake(format, None);
+            self.shapes_applied = Some(Instant::now());
+        } else {
+            self.shapes_applying = true;
+            self.bake_pending = Some(format);
+        }
+    }
+
+    /// Sends the overlay to the playback host on the next free turn.
+    fn push_overlay(&mut self) {
+        self.overlay_push = true;
+    }
+
+    /// The overlay for the display in use. Shapes stay out because they are
+    /// baked into the media.
+    fn overlay_config(&self) -> OverlayConfig {
+        OverlayConfig {
+            enabled: self.system_info.enabled,
+            interval_seconds: self.system_info.interval_seconds,
+            sensor_source: self.system_info.sensor_source.clone(),
+            layout: self
+                .system_info
+                .layouts
+                .get(format_key(self.playback_format()))
+                .map(|layout| layout.text_only())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Saves settled overlay edits and sends them. Reads the sensor list
+    /// once per interval while a page shows live values.
+    fn poll_overlay(&mut self) {
+        let now = Instant::now();
+        if overlay_due(self.overlay_dirty, now) {
+            self.overlay_dirty = None;
+            if let Err(error) = settings::set_system_info(&self.system_info) {
+                self.toasts.push(
+                    Level::Error,
+                    format!("Could not save the system info settings. {error}"),
+                );
+            }
+            self.push_overlay();
+        } else if let Some(edited) = self.overlay_dirty {
+            self.events
+                .context
+                .request_repaint_after((edited + OVERLAY_SETTLE).saturating_duration_since(now));
+        }
+        if self.sensors_wanted && !self.sensors_busy {
+            if now >= self.next_sensors {
+                self.sensors_busy = true;
+                let source = self.system_info.sensor_source.clone();
+                self.events.work(move |events| {
+                    events.send(Event::SensorsListed(Reader::new(&source).list()));
+                });
+            } else {
+                self.events
+                    .context
+                    .request_repaint_after(self.next_sensors.saturating_duration_since(now));
+            }
         }
     }
 
@@ -394,6 +559,10 @@ impl Desktop {
         }
         self.display_format = format;
         self.reset_display_playback();
+        // Each display size has its own overlay layout.
+        if self.system_info.enabled {
+            self.push_overlay();
+        }
     }
 
     fn reset_display_playback(&mut self) {
@@ -450,6 +619,12 @@ impl Desktop {
                         if let Some(error) = applied.cache_error {
                             self.toasts.push(Level::Warning, error);
                         }
+                        if let Some(item) = applied.layout.items().next() {
+                            self.remember_bake(item.target.format, applied.baked);
+                        }
+                        if std::mem::take(&mut self.shapes_applying) {
+                            self.shapes_applied = Some(Instant::now());
+                        }
                         self.active = Some(applied.layout);
                         self.recent = cache::recent()
                             .into_iter()
@@ -460,6 +635,24 @@ impl Desktop {
                         self.refresh();
                         self.read_display |=
                             self.brightness.is_none() && self.can_control_display();
+                    }
+                    Err(error) => {
+                        let error = String::from(error);
+                        self.shapes_applying = false;
+                        self.playback_status = PlaybackStatus::Failed(error.clone());
+                        self.toasts.push(Level::Error, error);
+                    }
+                }
+            }
+            Event::BakeDone(format, result) => {
+                self.work_busy = false;
+                self.shapes_applying = false;
+                match result {
+                    Ok(hash) => {
+                        self.playback_status = PlaybackStatus::Playing;
+                        self.standalone_retry = true;
+                        self.remember_bake(format, Some(hash));
+                        self.shapes_applied = Some(Instant::now());
                     }
                     Err(error) => {
                         let error = String::from(error);
@@ -494,6 +687,10 @@ impl Desktop {
                 }
             }
             Event::StandaloneExited { unexpected } => {
+                // A new worker starts without the overlay.
+                if self.system_info.enabled {
+                    self.push_overlay();
+                }
                 if self.service.standalone()
                     && matches!(
                         self.playback_status,
@@ -582,8 +779,53 @@ impl Desktop {
                         }
                         self.reset_display_playback();
                         self.read_display = self.can_control_display();
+                        if self.system_info.enabled {
+                            self.push_overlay();
+                        }
                     }
                     Err(error) => self.toasts.push(Level::Error, error),
+                }
+            }
+            Event::OverlaySet(result) => {
+                self.work_busy = false;
+                match result {
+                    Ok(()) => self.overlay_error = None,
+                    Err(error) => {
+                        let message = error.message().to_owned();
+                        if self.overlay_error.as_ref() != Some(&message) {
+                            self.toasts.push(Level::Error, error);
+                        }
+                        self.overlay_error = Some(message);
+                    }
+                }
+            }
+            Event::SensorsListed(result) => {
+                self.sensors_busy = false;
+                self.next_sensors = Instant::now()
+                    + Duration::from_secs(u64::from(self.system_info.interval_seconds));
+                match result {
+                    Ok(sensors) => {
+                        self.readings = sensors
+                            .iter()
+                            .filter_map(|sensor| {
+                                let value = sensor.value?;
+                                Some((
+                                    sensor.id.clone(),
+                                    Reading {
+                                        value,
+                                        unit: sensor.unit,
+                                    },
+                                ))
+                            })
+                            .collect();
+                        self.sensors = sensors;
+                        self.sensors_error = None;
+                    }
+                    Err(error) => {
+                        self.sensors.clear();
+                        self.readings.clear();
+                        self.sensors_error = Some(error.message().to_owned());
+                    }
                 }
             }
             Event::DownloadProgress(progress) => {
@@ -821,6 +1063,11 @@ impl Desktop {
         {
             self.playback_status = PlaybackStatus::Working("Preparing media…".into(), None);
             Work::Apply(Box::new(layout))
+        } else if self.can_control_display()
+            && let Some(format) = self.bake_pending.take()
+        {
+            self.playback_status = PlaybackStatus::Working("Rendering shapes…".into(), None);
+            Work::Bake(format)
         } else if let Some((level, deadline)) = self.brightness_write {
             if Instant::now() < deadline {
                 self.events
@@ -834,6 +1081,8 @@ impl Desktop {
             Work::ReadDisplay
         } else if std::mem::take(&mut self.list_requested) {
             Work::ListDisplays(self.display_generation)
+        } else if self.can_control_display() && std::mem::take(&mut self.overlay_push) {
+            Work::SetOverlay(self.overlay_config())
         } else if self.can_control_display()
             && self
                 .display_retry
@@ -1455,6 +1704,8 @@ impl eframe::App for Desktop {
         self.render_window(ctx);
         self.poll_updates(ctx);
         self.crop_dialog(ctx);
+        self.sensors_wanted = self.page == Page::SystemInfo && self.editor.preview_live;
+        self.poll_overlay();
         self.dispatch();
         self.toasts.show(ctx);
         let menu = self.tray.is_some().then(|| self.tray_menu());

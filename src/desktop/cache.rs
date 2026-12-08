@@ -163,6 +163,12 @@ pub fn stage(recent: &Recent, prepared: &Prepared) -> io::Result<()> {
         return Ok(());
     }
     fs::create_dir_all(crate::settings::media_cache()?)?;
+    write_record(&path, &recent.name, &recent.thumbnail, prepared)
+}
+
+/// Writes a cache record through a temporary file, so a reader never sees
+/// half of it.
+fn write_record(path: &Path, name: &str, thumbnail: &[u8], prepared: &Prepared) -> io::Result<()> {
     let temporary = path.with_extension(format!("{}.tmp", media::new_id()));
     let result = (|| {
         let mut file = fs::OpenOptions::new()
@@ -170,21 +176,66 @@ pub fn stage(recent: &Recent, prepared: &Prepared) -> io::Result<()> {
             .create_new(true)
             .open(&temporary)?;
         let (kind, bytes) = prepared.wire();
-        let target = u8::from(recent.target.half);
+        let target = u8::from(prepared.target().half);
         file.write_all(&[b'R', b'K', b'M', 1, kind, target])?;
-        let name_size = u16::try_from(recent.name.len()).map_err(io::Error::other)?;
+        let name_size = u16::try_from(name.len()).map_err(io::Error::other)?;
         file.write_all(&name_size.to_le_bytes())?;
-        file.write_all(&(recent.thumbnail.len() as u32).to_le_bytes())?;
-        file.write_all(recent.name.as_bytes())?;
-        file.write_all(&recent.thumbnail)?;
+        file.write_all(&(thumbnail.len() as u32).to_le_bytes())?;
+        file.write_all(name.as_bytes())?;
+        file.write_all(thumbnail)?;
         file.write_all(bytes)?;
         drop(file);
-        fs::rename(&temporary, &path)
+        fs::rename(&temporary, path)
     })();
     if result.is_err() {
         let _ = fs::remove_file(temporary);
     }
     result
+}
+
+/// The id of `base` media with shapes baked in: the first 16 bytes of
+/// SHA-256 over both values.
+pub fn bake_id(base: u128, shapes_hash: u64) -> u128 {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(base.to_le_bytes());
+    hasher.update(shapes_hash.to_le_bytes());
+    let digest = hasher.finalize();
+    u128::from_le_bytes(digest[..16].try_into().expect("16 of 32 digest bytes"))
+}
+
+/// Media with baked shapes. Never listed as recent media.
+pub fn load_baked(id: u128, target: Target) -> Result<Prepared, String> {
+    let folder = crate::settings::media_cache().map_err(|error| error.to_string())?;
+    load_baked_at(&folder, id, target)
+}
+
+fn load_baked_at(folder: &Path, id: u128, target: Target) -> Result<Prepared, String> {
+    let path = folder.join(format!("{id:032x}.baked"));
+    let (file, stored, kind) =
+        open(&path, id).map_err(|error| format!("Could not open baked media. {error}"))?;
+    if stored.target != target {
+        return Err("The baked media has the wrong display size.".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(media::MAX_MEDIA_STREAM as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    Prepared::from_cache(id, kind, target, bytes)
+}
+
+pub fn stage_baked(id: u128, prepared: &Prepared) -> io::Result<()> {
+    let folder = crate::settings::media_cache()?;
+    fs::create_dir_all(&folder)?;
+    stage_baked_at(&folder, id, prepared)
+}
+
+fn stage_baked_at(folder: &Path, id: u128, prepared: &Prepared) -> io::Result<()> {
+    let path = folder.join(format!("{id:032x}.baked"));
+    if path.is_file() {
+        return Ok(());
+    }
+    write_record(&path, "", &[], prepared)
 }
 
 pub fn remember(recent: &Recent, prepared: &Prepared) -> io::Result<()> {
@@ -215,7 +266,9 @@ fn remember_split_at(folder: &Path, left: u128, right: u128) -> io::Result<()> {
         .set_modified(SystemTime::now())
 }
 
-pub fn trim() {
+/// Removes old cache entries. Keeps the baked media of listed recent items
+/// for `shapes_hash`, the shapes of the display in use.
+pub fn trim(shapes_hash: Option<u64>) {
     let Ok(directory) = crate::settings::media_cache() else {
         return;
     };
@@ -225,6 +278,16 @@ pub fn trim() {
         .take(LIMIT)
         .flat_map(|(_, layout, _)| layout.items().map(|item| item.id))
         .collect();
+    let live_baked: HashSet<u128> = shapes_hash
+        .map(|hash| live_media.iter().map(|id| bake_id(*id, hash)).collect())
+        .unwrap_or_default();
+    if let Ok(baked) = files("baked") {
+        for (_, id, path) in baked {
+            if !live_baked.contains(&id) {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
     for (_, _, path) in records.iter().skip(LIMIT) {
         let _ = fs::remove_file(path);
     }

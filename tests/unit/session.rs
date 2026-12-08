@@ -156,6 +156,53 @@ fn device_info_frame(track: u64) -> Vec<u8> {
 }
 
 #[test]
+fn keepalive_runs_tick_at_the_instants_it_returns() {
+    let (_device, mut session) = fake_display();
+    let mut ticks = 0;
+    session
+        .keepalive(
+            Some(1),
+            0,
+            || false,
+            || {},
+            |_| {
+                ticks += 1;
+                Ok(Some(Instant::now() + Duration::from_millis(200)))
+            },
+        )
+        .unwrap();
+    // One tick at the start, then one every 200 ms for a second, between
+    // the 2 second pings.
+    assert!((5..=7).contains(&ticks), "{ticks} ticks");
+}
+
+#[test]
+fn keepalive_stops_ticking_after_none() {
+    let (_device, mut session) = fake_display();
+    let mut ticks = 0;
+    session
+        .keepalive(
+            Some(1),
+            0,
+            || false,
+            || {},
+            |_| {
+                ticks += 1;
+                Ok(None)
+            },
+        )
+        .unwrap();
+    assert_eq!(ticks, 1);
+}
+
+#[test]
+fn keepalive_fails_when_tick_fails() {
+    let (_device, mut session) = fake_display();
+    let result = session.keepalive(Some(1), 0, || false, || {}, |_| Err("broken".into()));
+    assert!(result.is_err());
+}
+
+#[test]
 fn the_link_keeps_reading_while_no_request_is_running() {
     let (device, session) = fake_display();
     // Nothing on the host side is waiting for this frame. The reader must

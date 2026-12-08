@@ -185,3 +185,158 @@ fn crop_preview_and_split_encode_use_the_selected_source_area() {
     fs::remove_file(stream).unwrap();
     fs::remove_dir(folder).unwrap();
 }
+
+#[test]
+#[ignore = "requires FFmpeg with libx264"]
+fn bake_draws_shapes_and_keeps_length() {
+    use crate::overlay::model::tests::shape;
+    use crate::overlay::model::{Fill, Rect, Rgb, ShapeKind};
+    use crate::playback::media::Format;
+
+    let folder = std::env::temp_dir().join(format!(
+        "rustykanali-bake-{:032x}",
+        super::super::media::new_id()
+    ));
+    fs::create_dir(&folder).unwrap();
+    let ffmpeg = crate::settings::ffmpeg().unwrap();
+    let make = |name: &str, source: &str, extra: &[&str]| {
+        let path = folder.join(name);
+        let result = Command::new(&ffmpeg)
+            .args(["-v", "error", "-f", "lavfi", "-i", source])
+            .args(extra)
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        path
+    };
+    let video = make("blue.mp4", "color=blue:s=640x360:d=3", &["-c:v", "libx264"]);
+    let still = make("blue.png", "color=blue:s=640x360", &["-frames:v", "1"]);
+    let first_frame = |media: &Prepared| {
+        let stream = folder.join("frame.h264");
+        fs::write(&stream, media.stream()).unwrap();
+        let output = Command::new(&ffmpeg)
+            .args(["-v", "error", "-f", "h264", "-i"])
+            .arg(&stream)
+            .args([
+                "-frames:v",
+                "1",
+                "-f",
+                "image2pipe",
+                "-c:v",
+                "png",
+                "pipe:1",
+            ])
+            .output()
+            .unwrap();
+        fs::remove_file(stream).unwrap();
+        image::load_from_memory_with_format(&output.stdout, image::ImageFormat::Png)
+            .unwrap()
+            .to_rgb8()
+    };
+
+    for (source, format) in [(&video, Format::Panorama), (&still, Format::Holo)] {
+        let target = Target::new(format, false).unwrap();
+        let base = encode(
+            source,
+            false,
+            target,
+            Framing::FIT_ON_BLACK,
+            Clip::whole(Some(3.0)),
+            Command::spawn,
+            |_| {},
+        )
+        .unwrap();
+        let (width, height) = format.dimensions();
+        let mut red = shape(
+            1,
+            ShapeKind::Rectangle { corner_radius: 0 },
+            Fill::Solid {
+                color: Rgb(0xFF0000),
+                opacity: 100,
+            },
+        );
+        red.rect = Rect {
+            x: 0,
+            y: 0,
+            width: 200,
+            height: 200,
+        };
+        let png = folder.join("shapes.png");
+        let picture = crate::overlay::shapes::render(&[red], width, height);
+        fs::write(&png, crate::overlay::shapes::to_png(&picture)).unwrap();
+        let mut progress = Vec::new();
+        let baked = bake(&base, &png, Command::spawn, |fraction| {
+            progress.push(fraction)
+        })
+        .unwrap();
+        fs::remove_file(png).unwrap();
+
+        assert_eq!(baked.kind(), base.kind());
+        assert_eq!(
+            frame_count(baked.stream()),
+            frame_count(base.stream()),
+            "{format:?}"
+        );
+        let frame = first_frame(&baked);
+        assert_eq!(frame.dimensions(), (width, height));
+        let [r, g, b] = frame.get_pixel(100, 100).0;
+        assert!(
+            r > 200 && g < 60 && b < 60,
+            "{format:?} shape pixel {r} {g} {b}"
+        );
+        let [r, _, b] = frame.get_pixel(width / 2, height / 2).0;
+        assert!(b > 200 && r < 60, "{format:?} media pixel {r} {b}");
+        if format == Format::Panorama {
+            assert!(progress.iter().any(|fraction| *fraction > 0.0));
+        }
+    }
+    fs::remove_dir_all(folder).unwrap();
+}
+
+fn joined(args: &[std::ffi::OsString]) -> String {
+    args.iter()
+        .map(|arg| arg.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn bake_args_contain_overlay_filter() {
+    let args = joined(&bake_args(
+        Path::new("base.h264"),
+        Path::new("shapes.png"),
+        Target::FULL,
+        2,
+    ));
+    assert!(
+        args.contains("-f h264 -framerate 30 -i base.h264"),
+        "{args}"
+    );
+    assert!(args.contains("-pattern_type none -i shapes.png"), "{args}");
+    assert!(
+        args.contains(
+            "-filter_complex [0:v][1:v]overlay=0:0:eof_action=repeat:format=auto,setsar=1,fps=30"
+        ),
+        "{args}"
+    );
+    assert!(args.contains("-c:v libx264"), "{args}");
+    assert!(args.ends_with("pipe:1"), "{args}");
+    assert!(!args.contains("-frames:v"), "{args}");
+}
+
+#[test]
+fn bake_args_keep_the_display_frame_rate_and_kind() {
+    let holo = Target::new(crate::playback::media::Format::Holo, false).unwrap();
+    let gif = joined(&bake_args(Path::new("b"), Path::new("s.png"), holo, 1));
+    assert!(gif.contains("-framerate 60 -i b"), "{gif}");
+    assert!(gif.contains("fps=60"), "{gif}");
+    assert!(gif.contains("-tune animation"), "{gif}");
+    let video = joined(&bake_args(Path::new("b"), Path::new("s.png"), holo, 2));
+    assert!(video.contains("-b:v 4M"), "{video}");
+    assert!(!video.contains("-frames:v"), "{video}");
+}

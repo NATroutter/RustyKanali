@@ -191,6 +191,29 @@ impl Prepared {
         (self.kind | ((self.target.format as u8) << 2), &self.bytes)
     }
 
+    pub fn id(&self) -> u128 {
+        self.id
+    }
+
+    pub fn kind(&self) -> u8 {
+        self.kind
+    }
+
+    pub fn target(&self) -> Target {
+        self.target
+    }
+
+    /// The raw H.264 stream, without the MXHD header of the smaller
+    /// displays.
+    pub fn stream(&self) -> &[u8] {
+        if !self.target.format.uses_mxhd() {
+            return &self.bytes;
+        }
+        // from_cache validated the header length.
+        let len = u32::from_le_bytes(self.bytes[..4].try_into().unwrap()) as usize;
+        &self.bytes[4 + len..]
+    }
+
     fn name(&self) -> String {
         let extension = ["png", "gif", "mp4"][self.kind as usize];
         format!(
@@ -418,25 +441,24 @@ fn upload(session: &mut Session, name: &str, data: &[u8]) -> crate::error::Resul
     Ok(())
 }
 
-/// Opens the display and restarts RustyKanali media that it already stores.
-/// Returns `None` when the display shows something else.
-pub fn resume(preferred: Option<&str>) -> crate::error::Result<Option<Session>> {
-    let mut session = Session::open_selected(preferred)?;
-    let config = query(&mut session, command::READ_CONFIG, &[])?;
+/// Restarts RustyKanali media that the display already stores. Returns false
+/// when the display shows something else.
+pub fn resume(session: &mut Session) -> crate::error::Result<bool> {
+    let config = query(session, command::READ_CONFIG, &[])?;
     let Ok(names) = selection(&config) else {
-        return Ok(None);
+        return Ok(false);
     };
     let Some(target) = Target::new(session.format, matches!(names, Layout::Split(..))) else {
-        return Ok(None);
+        return Ok(false);
     };
     let suffix = format!(".h264_{}x{}", target.width(), target.height());
     if !names
         .items()
         .all(|name| name.starts_with("RustyKanali-") && name.ends_with(&suffix))
     {
-        return Ok(None);
+        return Ok(false);
     }
-    let catalog = query(&mut session, command::FILE_LIST, &[])?;
+    let catalog = query(session, command::FILE_LIST, &[])?;
     let entries = crate::playback::protocol::catalog(&catalog)?;
     if !names.items().all(|name| {
         entries.iter().any(|entry| {
@@ -446,12 +468,10 @@ pub fn resume(preferred: Option<&str>) -> crate::error::Result<Option<Session>> 
                 && entry.path.rsplit('/').next() == Some(name.as_str())
         })
     }) {
-        return Ok(None);
+        return Ok(false);
     }
-    activate(&mut session, true, |config| {
-        verify_selection(config, &names)
-    })?;
-    Ok(Some(session))
+    activate(session, true, |config| verify_selection(config, &names))?;
+    Ok(true)
 }
 fn activate<T>(
     session: &mut Session,

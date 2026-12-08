@@ -13,13 +13,44 @@
 use std::io::{self, Read, Write};
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use crate::device::{self, DisplayList, MAX_DISPLAY_KEY, VerifiedDisplay};
 use crate::error::{Error, ErrorKind, Result};
+use crate::overlay::model::{Layout as OverlayLayout, nearest_interval};
 use crate::playback::media::{DisplayStatus, Layout, MAX_LAYOUT_PAYLOAD, Prepared};
 
 /// Largest body of any message other than a media upload.
 const MAX_BODY: usize = 64 * 1024;
 const HEADER_SIZE: usize = 5;
+
+/// The live overlay that the host keeps on the display.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct OverlayConfig {
+    pub enabled: bool,
+    pub interval_seconds: u8,
+    /// The LibreHardwareMonitor web server address. Used on Windows only.
+    #[serde(default = "default_source")]
+    pub sensor_source: String,
+    /// Text elements only. Shapes are baked into the media.
+    pub layout: OverlayLayout,
+}
+
+fn default_source() -> String {
+    crate::sensors::DEFAULT_SOURCE.into()
+}
+
+impl OverlayConfig {
+    /// Snaps the interval to an allowed value and checks the sensor source
+    /// and the layout limits.
+    pub fn checked(mut self) -> std::result::Result<Self, String> {
+        self.interval_seconds = nearest_interval(self.interval_seconds);
+        crate::sensors::check_source(&self.sensor_source)?;
+        self.layout.validate()?;
+        Ok(self)
+    }
+}
 
 /// What the desktop asks the playback host to do.
 pub enum Request {
@@ -37,6 +68,8 @@ pub enum Request {
     SetBrightness(u8),
     ListDisplays,
     SelectDisplay(String),
+    /// Replaces the live overlay.
+    SetOverlay(OverlayConfig),
 }
 
 mod request_tag {
@@ -47,6 +80,7 @@ mod request_tag {
     pub const SET_BRIGHTNESS: u8 = 5;
     pub const LIST_DISPLAYS: u8 = 6;
     pub const SELECT_DISPLAY: u8 = 7;
+    pub const SET_OVERLAY: u8 = 8;
 }
 
 impl Request {
@@ -59,6 +93,7 @@ impl Request {
             Self::SetBrightness(_) => "set brightness",
             Self::ListDisplays => "list displays",
             Self::SelectDisplay(_) => "select display",
+            Self::SetOverlay(_) => "set overlay",
         }
     }
 
@@ -82,6 +117,11 @@ impl Request {
             Self::SelectDisplay(key) => {
                 write_header(&mut output, SELECT_DISPLAY, key.len())?;
                 output.write_all(key.as_bytes())?;
+            }
+            Self::SetOverlay(config) => {
+                let body = serde_json::to_vec(config).map_err(io::Error::other)?;
+                write_header(&mut output, SET_OVERLAY, body.len())?;
+                output.write_all(&body)?;
             }
         }
         output.flush()
@@ -143,6 +183,16 @@ impl Request {
                     return Err(invalid("display selection"));
                 }
                 Self::SelectDisplay(key)
+            }
+            SET_OVERLAY => {
+                if size > MAX_BODY {
+                    return Err(invalid("overlay size"));
+                }
+                let mut body = vec![0; size];
+                input.read_exact(&mut body)?;
+                let config: OverlayConfig =
+                    serde_json::from_slice(&body).map_err(|_| invalid("overlay"))?;
+                Self::SetOverlay(config.checked().map_err(|_| invalid("overlay"))?)
             }
             _ => return Err(invalid("request")),
         };

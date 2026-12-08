@@ -24,6 +24,35 @@ fn device_info_is_correlated_to_its_request() {
     assert!(Query::FileList.response(&frame[8..], 42).is_err());
 }
 
+/// A reply to an overlay layout, shaped like the firmware's.
+fn overlay_reply(track: u64, code: u64, with_ack: bool) -> Vec<u8> {
+    let mut header = Vec::new();
+    put_integer(&mut header, 1, 1);
+    put_integer(&mut header, 2, track);
+    let mut error = Vec::new();
+    put_integer(&mut error, 1, code);
+    put_message(&mut error, 2, b"missing font label skipped");
+    let mut payload = Vec::new();
+    put_message(&mut payload, 1, &header);
+    put_message(&mut payload, 2, &error);
+    if with_ack {
+        put_message(&mut payload, command::reply(command::WRITE_CONFIG), &[]);
+    }
+    payload
+}
+
+#[test]
+fn periodic_response_accepts_overlay_font_warning() {
+    assert!(check_periodic_response(&overlay_reply(5, MISSING_FONT, true)).unwrap());
+}
+
+#[test]
+fn periodic_response_still_rejects_other_errors() {
+    assert!(!check_periodic_response(&overlay_reply(5, 2, true)).unwrap());
+    // Code 1 counts as a font warning only on an overlay reply.
+    assert!(!check_periodic_response(&overlay_reply(5, MISSING_FONT, false)).unwrap());
+}
+
 #[test]
 fn malformed_catalog_entries_are_rejected() {
     let mut entry = Vec::new();

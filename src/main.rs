@@ -14,10 +14,14 @@ mod linux;
 mod logging;
 #[cfg(any(windows, target_os = "linux"))]
 mod net;
+#[cfg(any(windows, target_os = "linux"))]
+mod overlay;
 #[cfg(any(windows, target_os = "linux", test))]
 mod playback;
 #[cfg(any(windows, target_os = "linux"))]
 mod process;
+#[cfg(any(windows, target_os = "linux"))]
+mod sensors;
 #[cfg(any(windows, target_os = "linux"))]
 mod service;
 #[cfg(any(windows, target_os = "linux"))]
@@ -308,9 +312,15 @@ mod cli {
             Hold::UntilStopped => (None, 0),
         };
         watchdog::watched(KEEPALIVE_DEADLINE, |heartbeat| {
-            session.keepalive(seconds, pause_seconds, stopped, || {
-                let _ = heartbeat.send(());
-            })
+            session.keepalive(
+                seconds,
+                pause_seconds,
+                stopped,
+                || {
+                    let _ = heartbeat.send(());
+                },
+                |_| Ok(None),
+            )
         })
     }
 }

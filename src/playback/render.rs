@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -248,7 +249,7 @@ pub fn encode(
     framing: Framing,
     clip: Clip,
     spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
-    mut progress: impl FnMut(f32),
+    progress: impl FnMut(f32),
 ) -> Result<Prepared, String> {
     let (mut command, kind) = input(path, image_only, clip.start)?;
     if kind == Kind::Image {
@@ -260,40 +261,66 @@ pub fn encode(
     } else if let Some(end) = clip.end {
         command.arg("-t").arg(seconds(end - clip.start.max(0.0)));
     }
-    let duration = clip.length();
     let (width, height, fps) = (target.width(), target.height(), target.fps(kind as u8));
     let filter = framing.filter(width, height);
     command
-        .args([
-            "-loglevel",
-            "error",
-            "-nostats",
-            "-progress",
-            "pipe:2",
-            "-vf",
-        ])
+        .args(PROGRESS_ARGS)
+        .arg("-vf")
         .arg(format!("{filter},setsar=1,fps={fps}"))
-        .args(["-an", "-c:v", "libx264", "-pix_fmt", "yuv420p"]);
+        .args(encoder_args(target, kind as u8));
+    run_encoder(
+        command,
+        kind as u8,
+        target,
+        Expected::Seconds(clip.length()),
+        spawn,
+        progress,
+    )
+}
+
+/// Quiet logging with machine-readable progress on standard error.
+const PROGRESS_ARGS: [&str; 5] = ["-loglevel", "error", "-nostats", "-progress", "pipe:2"];
+
+/// The FFmpeg options after the filter: H.264 settings for the display
+/// and the media kind, then the raw stream on standard output.
+fn encoder_args(target: Target, kind: u8) -> Vec<String> {
+    let mut args: Vec<&str> = vec!["-an", "-c:v", "libx264", "-pix_fmt", "yuv420p"];
     if target.format.uses_mxhd() {
-        command.args(["-profile:v", "main", "-level:v", "4.1", "-preset", "fast"]);
-        match kind {
-            Kind::Image => {
-                command.args(["-crf", "18"]);
-            }
-            Kind::Gif => {
-                command.args(["-crf", "18", "-tune", "animation"]);
-            }
-            Kind::Video => {
-                command.args(["-b:v", "4M", "-maxrate", "12M", "-bufsize", "24M"]);
-            }
-        }
+        args.extend(["-profile:v", "main", "-level:v", "4.1", "-preset", "fast"]);
+        args.extend(match kind {
+            0 => &["-crf", "18"][..],
+            1 => &["-crf", "18", "-tune", "animation"],
+            _ => &["-b:v", "4M", "-maxrate", "12M", "-bufsize", "24M"],
+        });
     } else {
-        command.args(["-preset", "veryfast", "-crf", "23"]);
+        args.extend(["-preset", "veryfast", "-crf", "23"]);
     }
+    args.extend(["-f", "h264", "-fs"]);
+    let mut args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+    args.push(MAX_MEDIA_STREAM.to_string());
+    args.push("pipe:1".into());
+    args
+}
+
+/// What the progress fraction is measured against.
+enum Expected {
+    /// The output length in seconds, when known.
+    Seconds(Option<f64>),
+    /// The number of output frames, when known.
+    Frames(Option<u32>),
+}
+
+/// Runs an FFmpeg command that writes a raw H.264 stream to standard
+/// output and reports progress from standard error.
+fn run_encoder(
+    mut command: Command,
+    kind: u8,
+    target: Target,
+    expected: Expected,
+    spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
+    mut progress: impl FnMut(f32),
+) -> Result<Prepared, String> {
     command
-        .args(["-f", "h264", "-fs"])
-        .arg(MAX_MEDIA_STREAM.to_string())
-        .arg("pipe:1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -305,13 +332,17 @@ pub fn encode(
         let mut frames = 0;
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
             if let Some(value) = line.strip_prefix("out_time_us=")
-                && let (Some(duration), Ok(micros)) = (duration, value.parse::<f64>())
+                && let (Expected::Seconds(Some(duration)), Ok(micros)) =
+                    (&expected, value.parse::<f64>())
             {
                 progress((micros / (duration * 1_000_000.0)).clamp(0.0, 0.99) as f32);
             } else if let Some(value) = line.strip_prefix("frame=")
                 && let Ok(count) = value.trim().parse::<u32>()
             {
                 frames = count;
+                if let Expected::Frames(Some(total)) = expected {
+                    progress((count as f32 / total.max(1) as f32).clamp(0.0, 0.99));
+                }
             } else if !line.contains('=') && errors.len() < 12 {
                 errors.push(line);
             }
@@ -329,7 +360,167 @@ pub fn encode(
     if output.stdout.len() >= MAX_MEDIA_STREAM {
         return Err("Encoded media reached the 64 MiB limit.".into());
     }
-    Prepared::from_encoded(kind as u8, target, output.stdout, frames)
+    Prepared::from_encoded(kind, target, output.stdout, frames)
+}
+
+/// The FFmpeg arguments that draw `shapes_png` over every frame of the raw
+/// H.264 stream in `base_file` and encode the result for `target`.
+fn bake_args(base_file: &Path, shapes_png: &Path, target: Target, kind: u8) -> Vec<OsString> {
+    let fps = target.fps(kind);
+    let mut args: Vec<OsString> = [
+        "-nostdin",
+        "-hide_banner",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-f",
+        "h264",
+        "-framerate",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    // A raw stream has no timing. Read it at the rate it was encoded with,
+    // so the baked media keeps its length.
+    args.push(fps.to_string().into());
+    args.push("-i".into());
+    args.push(base_file.into());
+    // One picture. The overlay repeats it until the base stream ends, so
+    // every base frame is kept.
+    args.extend(["-f", "image2", "-pattern_type", "none", "-i"].map(OsString::from));
+    args.push(shapes_png.into());
+    args.extend(PROGRESS_ARGS.map(OsString::from));
+    args.push("-filter_complex".into());
+    args.push(
+        format!("[0:v][1:v]overlay=0:0:eof_action=repeat:format=auto,setsar=1,fps={fps}").into(),
+    );
+    args.extend(encoder_args(target, kind).into_iter().map(OsString::from));
+    args
+}
+
+/// Draws the shapes in `shapes_png` over `base` and encodes the result for
+/// the same display. The PNG has the size of the base media.
+pub fn bake(
+    base: &Prepared,
+    shapes_png: &Path,
+    spawn: impl Fn(&mut Command) -> io::Result<Child>,
+    progress: impl FnMut(f32),
+) -> Result<Prepared, String> {
+    let stream = base.stream();
+    let folder = crate::settings::media_cache().map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+    let base_file = folder.join(format!("{:032x}.bake.h264", super::media::new_id()));
+    std::fs::write(&base_file, stream)
+        .map_err(|error| format!("Could not prepare the media for shapes. {error}"))?;
+    let result = if base.kind() == Kind::Image as u8 {
+        bake_still(base, &base_file, shapes_png, spawn, progress)
+    } else {
+        let mut command =
+            Command::new(crate::settings::ffmpeg().map_err(|error| error.to_string())?);
+        command.no_window().args(bake_args(
+            &base_file,
+            shapes_png,
+            base.target(),
+            base.kind(),
+        ));
+        run_encoder(
+            command,
+            base.kind(),
+            base.target(),
+            Expected::Frames(frame_count(stream)),
+            spawn,
+            progress,
+        )
+    };
+    let _ = std::fs::remove_file(&base_file);
+    result
+}
+
+/// Bakes still media: decodes its picture, draws the shapes over it and
+/// encodes the result as a new still. FFmpeg filters drop the only frame
+/// of a single-frame stream, so the drawing happens here.
+fn bake_still(
+    base: &Prepared,
+    base_file: &Path,
+    shapes_png: &Path,
+    spawn: impl Fn(&mut Command) -> io::Result<Child>,
+    progress: impl FnMut(f32),
+) -> Result<Prepared, String> {
+    let mut command = Command::new(crate::settings::ffmpeg().map_err(|error| error.to_string())?);
+    command
+        .no_window()
+        .args([
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-f",
+            "h264",
+            "-i",
+        ])
+        .arg(base_file)
+        .args([
+            "-frames:v",
+            "1",
+            "-c:v",
+            "png",
+            "-f",
+            "image2pipe",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = spawn(&mut command)
+        .and_then(Child::wait_with_output)
+        .map_err(launch_error)?;
+    if !output.status.success() || output.stdout.is_empty() {
+        return Err(format!(
+            "Could not read the media picture. {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let mut picture = image::load_from_memory_with_format(&output.stdout, image::ImageFormat::Png)
+        .map_err(|error| format!("Could not read the media picture. {error}"))?
+        .into_rgba8();
+    let shapes = image::open(shapes_png)
+        .map_err(|error| format!("Could not read the shapes. {error}"))?
+        .into_rgba8();
+    image::imageops::overlay(&mut picture, &shapes, 0, 0);
+    let still = base_file.with_extension("png");
+    picture
+        .save(&still)
+        .map_err(|error| format!("Could not prepare the media for shapes. {error}"))?;
+    let target = base.target();
+    // The picture already has the display size, so fitting changes nothing.
+    let result = encode(
+        &still,
+        true,
+        target,
+        Framing::FIT_ON_BLACK,
+        Clip::whole(Some(60.0)),
+        |command| spawn(command),
+        progress,
+    );
+    let _ = std::fs::remove_file(&still);
+    result
+}
+
+/// The number of frames in a raw H.264 stream, counted by the slices that
+/// start a picture.
+fn frame_count(stream: &[u8]) -> Option<u32> {
+    let mut count = 0_u32;
+    for window in stream.windows(5) {
+        let [0, 0, 1, header, first] = *window else {
+            continue;
+        };
+        // A coded slice (types 1 and 5) whose first macroblock is 0.
+        if matches!(header & 0x1F, 1 | 5) && first & 0x80 != 0 {
+            count += 1;
+        }
+    }
+    (count > 0).then_some(count)
 }
 
 #[cfg(test)]

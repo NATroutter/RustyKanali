@@ -1,6 +1,26 @@
 use super::*;
 
 #[test]
+fn shapes_over_black_are_opaque_and_keep_the_shape_color() {
+    use crate::overlay::model::{Fill, Rgb, ShapeKind, tests::shape};
+    let red = shape(
+        1,
+        ShapeKind::Rectangle { corner_radius: 0 },
+        Fill::Solid {
+            color: Rgb(0xff0000),
+            opacity: 50,
+        },
+    );
+    let picture = shapes_over_black(&[red], (640, 480));
+    assert_eq!(picture.dimensions(), (640, 480));
+    let inside = picture.get_pixel(100, 50).0;
+    assert_eq!(inside[3], 255);
+    assert!((120..=135).contains(&inside[0]), "{inside:?}");
+    assert_eq!((inside[1], inside[2]), (0, 0));
+    assert_eq!(picture.get_pixel(400, 300).0, [0, 0, 0, 255]);
+}
+
+#[test]
 #[ignore = "needs internet access"]
 fn the_release_check_reaches_github() {
     // The current build is never newer than itself, so any answer but an
