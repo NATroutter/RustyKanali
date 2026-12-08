@@ -8,7 +8,6 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::time::Duration;
 
 use super::ipc::{Link, Request, Response};
-use super::update::BUILD_ID;
 use crate::error::{Context, Result};
 use crate::playback::media::{self, Layout, Prepared};
 use crate::settings;
@@ -169,7 +168,6 @@ impl<L: Fn(&Link)> Playback<L> {
             Request::SelectDisplay(key) => self.select_display(key).map(|()| Response::Done),
             Request::Restore => self.restore().map(|()| Response::Done),
             Request::Stop => self.stop().map(|()| Response::Done),
-            Request::BuildId => Ok(Response::Build(BUILD_ID.into())),
         };
         // The requester may have given up waiting.
         let _ = reply.send(result);

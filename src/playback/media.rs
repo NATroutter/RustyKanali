@@ -103,6 +103,13 @@ pub enum Layout<T> {
 }
 
 impl<T> Layout<T> {
+    pub fn map<U>(self, mut map: impl FnMut(T) -> U) -> Layout<U> {
+        match self {
+            Self::Full(item) => Layout::Full(map(item)),
+            Self::Split(left, right) => Layout::Split(map(left), map(right)),
+        }
+    }
+
     pub fn try_map<U, E>(self, mut map: impl FnMut(T) -> Result<U, E>) -> Result<Layout<U>, E> {
         Ok(match self {
             Self::Full(item) => Layout::Full(map(item)?),
@@ -322,7 +329,7 @@ pub fn encode(path: &Path, image_only: bool, format: Format) -> Result<Prepared,
             format,
             half: false,
         },
-        None,
+        super::render::Framing::FIT_ON_BLACK,
         None,
         std::process::Command::spawn,
         |_| {},

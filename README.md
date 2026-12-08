@@ -47,14 +47,16 @@ The `v0.1.0` release executable provides playback and brightness control on `391
 
 RustyKanali runs on Windows x64. For media playback, connect a device with playback support listed above and install FFmpeg with the `libx264` encoder. Close the official KANALI app before starting playback so it releases the display.
 
-1. Open `RustyKanali.exe` from [Releases](https://github.com/NATroutter/RustyKanali/releases) or [build it from source](#build-from-source).
+1. Download `RustyKanali-<version>-x64.msi` from [Releases](https://github.com/NATroutter/RustyKanali/releases) and run it. The installer puts `RustyKanali.exe` in `C:\Program Files\RustyKanali` and adds RustyKanali to the Start menu. Running the installer for a newer version upgrades the app in place. Uninstall it from **Settings → Apps → Installed apps**.
 2. In **Settings → FFmpeg**, use **Test FFmpeg** to verify automatic detection. For a custom location, turn off **Automatic detection** and choose the folder containing `ffmpeg.exe`. To install FFmpeg through the app, use the default download folder or choose an empty folder, then click **Download FFmpeg**.
-3. In **Playback**, select media, adjust the crop or choose **Fit to frame**, then click **Done**. On a device that supports split screen, use the mode selector to choose **Full screen** or **Split screen**.
+3. In **Playback**, select media, adjust the crop or choose **Fit to frame**, then click **Done**. In **Fit to frame**, choose the color that fills the space around the media, or turn on **Pick from image** and click the preview to use a color from it. On a device that supports split screen, use the mode selector to choose **Full screen** or **Split screen**.
 4. For split playback, choose media for both **Side A** and **Side B**. Once both sides are selected, changing either side applies the pair automatically. Switching to a mode with a complete selection applies that selection too. Click a thumbnail or split preset in **Recent media** to apply it again.
 
 Processing progress appears at the bottom of the **Display** card. Playback status appears on the left of the top bar and service status on the right. **Settings → Display devices** shows the connected model, USB ID, supported layouts, firmware, and device app version when available.
 
-Use **Settings → General → Create shortcut…** to put a Windows shortcut in a folder of your choice. The shortcut points to the copy of RustyKanali you currently have open. Windows asks for administrator approval if the folder requires it.
+Use **Settings → General → Create shortcut…** to put a Windows shortcut in a folder of your choice. The shortcut points to the copy of RustyKanali you currently have open.
+
+The release page also has a portable `RustyKanali.exe`. It runs the app and the command line without installation, but it cannot install the Windows service. Use the installer for playback in the background. Windows asks for administrator approval if the folder requires it.
 
 **Automatic detection** looks for FFmpeg through `RUSTYKANALI_FFMPEG`, then resolves `ffmpeg.exe` on PATH when no override is set. The app remembers your custom executable when you switch modes. The optional download uses `%LOCALAPPDATA%\RustyKanali\FFmpeg` by default.
 
@@ -62,11 +64,11 @@ Use **Settings → General → Create shortcut…** to put a Windows shortcut in
 
 ## Playback in the background
 
-Standalone playback stops when the app closes and resumes the saved RustyKanali selection when it opens again. If the USB playback session drops, the top bar shows when the app is reconnecting. To keep the display playing after closing the app, install the optional service from **Settings → Windows service**. Installation hands off the saved display selection to the service.
+Standalone playback stops when the app closes and resumes the saved RustyKanali selection when it opens again. If the USB playback session drops, the top bar shows when the app is reconnecting. To keep the display playing after closing the app, install the optional service from **Settings → Windows service**. Installation hands off the saved display selection to the service. The service runs the installed `RustyKanali.exe`, so this option needs the app installed with the installer. If you stop or uninstall the service while the app is open, the app continues the same playback on its own.
 
 The service runs under LocalService and checks the selected display's layout and media catalog before resuming playback. In **Settings → Windows service**, the manual **Start service** or **Stop service** button and the **Start service with Windows** switch become available after installation. Automatic startup is on by default and starts the service before sign-in. Turn it off to use manual startup. Windows asks for administrator approval for service changes, including changing the selected display while the service is stopped.
 
-When you launch a newer RustyKanali build, the app updates the installed Windows service in place using that build's executable. Approve the Windows administrator prompt if it appears. The service keeps its startup setting and selected display. The update restarts running services and recovers automatic services that exited with an error. A service you stopped manually stays stopped. Windows retries unexpected service exits so playback can reconnect when the display is available. GitHub release checks continue to work independently.
+To update, run the installer for the newer version. It stops the service, replaces the executable and starts the service again when it was running or **Start service with Windows** is on. The service keeps its startup setting and selected display. Uninstalling RustyKanali also removes the service. Windows retries unexpected service exits so playback can reconnect when the display is available. GitHub release checks continue to work independently.
 
 ## Command line
 
@@ -108,13 +110,19 @@ cargo build --locked --offline --release
 
 The desktop, CLI, and Windows service are built into `target/release/RustyKanali.exe`.
 
+To build the installer, install the [.NET SDK](https://dotnet.microsoft.com/download) and run the script below. It restores [WiX Toolset](https://wixtoolset.org/) v7 as a local .NET tool and writes the MSI to `target/installer`. The script accepts the WiX Toolset EULA for the build. Review the [Open Source Maintenance Fee](https://wixtoolset.org/osmf/) terms before you run it.
+
+```powershell
+.\installer\build.ps1
+```
+
 ```powershell
 cargo fmt --check
 cargo clippy --locked --offline --all-targets -- -D warnings
 cargo test --locked --offline
 ```
 
-The Windows workflow builds and tests `main` and pull requests. A version tag builds the executable and creates a draft GitHub release with a SHA-256 checksum.
+The Windows workflow builds and tests `main` and pull requests. A version tag builds the installer and the executable and creates a draft GitHub release with SHA-256 checksums.
 
 ## Reporting an issue
 

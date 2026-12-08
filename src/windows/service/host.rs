@@ -21,7 +21,6 @@ use windows_sys::core::{PWSTR, w};
 use super::ipc::{Request, Response};
 use super::pipe::{PIPE_NAME, Server};
 use super::playback::{self, Host, Job};
-use super::update::BUILD_ID;
 use crate::error::{Context, Result};
 use crate::windows::overlapped::Event;
 
@@ -185,12 +184,7 @@ fn serve(stop: &Event, restore_on_install: bool) -> io::Result<()> {
         })?;
     report(SERVICE_RUNNING, NO_ERROR, 0);
 
-    let result = server.serve(stop, |request| match request {
-        // Answered here so an upgrade can confirm the build while the
-        // playback thread is busy with the display.
-        Request::BuildId => Some(Ok(Response::Build(BUILD_ID.into()))),
-        request => forward(&jobs, request),
-    });
+    let result = server.serve(stop, |request| forward(&jobs, request));
     if let Err(error) = &result {
         log::error!("The service pipe failed. {error}");
     }

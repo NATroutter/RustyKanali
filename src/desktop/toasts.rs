@@ -140,7 +140,12 @@ impl Toasts {
                                     ui.label(
                                         RichText::new(title).color(accent).strong().size(12.0),
                                     );
-                                    ui.label(RichText::new(&toast.body).color(Color32::WHITE));
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&toast.body).color(Color32::WHITE),
+                                        )
+                                        .selectable(true),
+                                    );
                                 });
                                 close
                             })

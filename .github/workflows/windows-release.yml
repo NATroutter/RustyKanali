@@ -43,13 +43,19 @@ jobs:
         run: cargo build --locked --offline --release
       - name: Verify executable
         run: .\target\release\RustyKanali.exe --version
-      - name: Package executable and checksum
+      - name: Build installer
+        shell: pwsh
+        run: ./installer/build.ps1 -SkipCargo
+      - name: Package installer, executable and checksums
         shell: pwsh
         run: |
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item target/release/RustyKanali.exe dist/RustyKanali.exe
-          $hash = (Get-FileHash dist/RustyKanali.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  RustyKanali.exe" | Set-Content dist/RustyKanali.exe.sha256 -Encoding ascii
+          Copy-Item target/installer/*.msi dist/
+          foreach ($file in Get-ChildItem dist -File) {
+            $hash = (Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($file.Name)" | Set-Content "$($file.FullName).sha256" -Encoding ascii
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: RustyKanali-windows-x64
@@ -78,7 +84,7 @@ jobs:
           if ($tag -cnotmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$') {
             throw "Expected a version tag, such as v0.1.0."
           }
-          $assets = @('dist/RustyKanali.exe', 'dist/RustyKanali.exe.sha256')
+          $assets = @(Get-ChildItem dist -File | ForEach-Object FullName)
           $draft = gh release view $tag --repo $env:GITHUB_REPOSITORY --json isDraft --jq '.isDraft' 2>$null
           if ($LASTEXITCODE -eq 0) {
             if ($draft -ne 'true') { throw "Release $tag is already published." }

@@ -34,6 +34,33 @@ impl Crop {
     }
 }
 
+/// How media is placed in the display frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Framing {
+    /// Show this part of the media, scaled to fill the frame.
+    Crop(Crop),
+    /// Show all of the media and fill the rest of the frame with this sRGB
+    /// color.
+    Fit { background: [u8; 3] },
+}
+
+impl Framing {
+    pub const FIT_ON_BLACK: Self = Self::Fit {
+        background: [0, 0, 0],
+    };
+
+    fn filter(self, width: u32, height: u32) -> String {
+        match self {
+            Self::Crop(crop) => format!("{},scale={width}:{height}", crop.filter()),
+            Self::Fit {
+                background: [red, green, blue],
+            } => format!(
+                "scale=w='max(2,trunc(min({width},{height}*dar)/2)*2)':h='max(2,trunc(min({height},{width}/dar)/2)*2)',pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=0x{red:02x}{green:02x}{blue:02x}"
+            ),
+        }
+    }
+}
+
 pub struct Preview {
     pub image: image::RgbaImage,
     pub duration: Option<f64>,
@@ -155,7 +182,7 @@ pub fn encode(
     path: &Path,
     image_only: bool,
     target: Target,
-    crop: Option<Crop>,
+    framing: Framing,
     duration: Option<f64>,
     spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
     mut progress: impl FnMut(f32),
@@ -169,12 +196,7 @@ pub fn encode(
         }
     }
     let (width, height, fps) = (target.width(), target.height(), target.fps(kind as u8));
-    let filter = match crop {
-        Some(crop) => format!("{},scale={width}:{height}", crop.filter()),
-        None => format!(
-            "scale=w='max(2,trunc(min({width},{height}*dar)/2)*2)':h='max(2,trunc(min({height},{width}/dar)/2)*2)',pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
-        ),
-    };
+    let filter = framing.filter(width, height);
     command
         .args([
             "-loglevel",

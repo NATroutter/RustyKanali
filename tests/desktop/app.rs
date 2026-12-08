@@ -370,8 +370,9 @@ fn service_controls_follow_installation_and_running_state() {
     let ctx = egui::Context::default();
     ctx.enable_accesskit();
     let mut desktop = Desktop::with_context(&ctx);
-    let mut render = |service| {
+    let mut render = |service, installed| {
         desktop.service = service;
+        desktop.installed_copy = installed;
         desktop.service_autostart = Some(false);
         ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| desktop.service_card(ui));
@@ -390,7 +391,9 @@ fn service_controls_follow_installation_and_running_state() {
             })
             .unwrap_or_else(|| panic!("expected a service control named {label}"))
     };
-    let absent = render(ServiceState::Absent);
+    let portable = render(ServiceState::Absent, false);
+    assert!(disabled(&portable, "Install service", Role::Button));
+    let absent = render(ServiceState::Absent, true);
     assert!(!disabled(&absent, "Install service", Role::Button));
     assert!(disabled(&absent, "Start service", Role::Button));
     assert!(disabled(
@@ -398,14 +401,14 @@ fn service_controls_follow_installation_and_running_state() {
         "Start service with Windows",
         Role::CheckBox
     ));
-    let stopped = render(ServiceState::Stopped);
+    let stopped = render(ServiceState::Stopped, true);
     assert!(!disabled(&stopped, "Start service", Role::Button));
     assert!(!disabled(
         &stopped,
         "Start service with Windows",
         Role::CheckBox
     ));
-    let running = render(ServiceState::Running);
+    let running = render(ServiceState::Running, true);
     assert!(!disabled(&running, "Stop service", Role::Button));
     assert!(!disabled(&running, "Uninstall service", Role::Button));
 }
@@ -485,6 +488,46 @@ fn incomplete_layouts_leave_the_active_media_playing() {
         matches!(desktop.active, Some(Layout::Split(left, right)) if left.id == 2 && right.id == 3)
     );
     assert!(matches!(desktop.playback_status, PlaybackStatus::Playing));
+}
+
+#[test]
+fn the_desktop_takes_over_playback_when_the_service_stops_or_is_removed() {
+    let ctx = egui::Context::default();
+    let item = |id| Recent {
+        id,
+        name: format!("Media {id}"),
+        target: Target::FULL,
+        thumbnail: std::sync::Arc::from([]),
+    };
+    for (previous, now, takes_over) in [
+        (ServiceState::Running, ServiceState::Stopped, true),
+        (ServiceState::Stopping, ServiceState::Stopped, true),
+        (ServiceState::Running, ServiceState::Absent, true),
+        (ServiceState::Stopping, ServiceState::Absent, true),
+        // Starting, or a service that never played, hands nothing over.
+        (ServiceState::Stopped, ServiceState::Running, false),
+        (ServiceState::Absent, ServiceState::Stopped, false),
+        (ServiceState::Running, ServiceState::Stopping, false),
+    ] {
+        let mut desktop = Desktop::with_context(&ctx);
+        desktop.active = Some(Layout::Full(item(7)));
+        desktop.service = now;
+        desktop.take_over_playback(previous);
+        let queued = matches!(
+            &desktop.pending,
+            Some(Layout::Full(Choice::Cached(recent))) if recent.id == 7
+        );
+        assert_eq!(queued, takes_over, "{previous:?} to {now:?}");
+    }
+
+    // A stopped service still lets the desktop drive the display.
+    let mut desktop = Desktop::with_context(&ctx);
+    desktop.devices = Ok(models(&["1021"]));
+    desktop.service = ServiceState::Stopped;
+    assert!(desktop.can_control_display());
+    // Nothing is queued without media that was playing.
+    desktop.take_over_playback(ServiceState::Running);
+    assert!(desktop.pending.is_none());
 }
 
 #[test]
@@ -741,12 +784,15 @@ fn recent_tiles_replace_display_previews_and_switch_modes_on_click() {
     let split = text(&first, "Left.png + Right.png", 804.0).unwrap();
     let _ = render(pointer(split, true));
     let split_view = render(pointer(split, false));
-    let left = text(&split_view, "Left.png", 360.0).expect("left slot updated in the click frame");
-    assert!(text(&split_view, "Right.png", 360.0).is_some());
-    assert!(text(&split_view, "Apply split", 410.0).is_none());
-    assert!(text(&split_view, "Previous.png", 360.0).is_none());
+    // Text above the Recent media heading belongs to the Display card.
+    let display = |output: &egui::FullOutput| text(output, "Recent media", f32::MAX).unwrap().y;
+    let bottom = display(&split_view);
+    let left = text(&split_view, "Left.png", bottom).expect("left slot updated in the click frame");
+    assert!(text(&split_view, "Right.png", bottom).is_some());
+    assert!(text(&split_view, "Apply split", bottom).is_none());
+    assert!(text(&split_view, "Previous.png", bottom).is_none());
     for label in ["Replace", "Side A", "Side B"] {
-        assert!(text(&split_view, label, 410.0).is_none());
+        assert!(text(&split_view, label, bottom).is_none());
     }
 
     let hover = render(vec![egui::Event::PointerMoved(left - vec2(0.0, 45.0))]);
@@ -761,12 +807,13 @@ fn recent_tiles_replace_display_previews_and_switch_modes_on_click() {
     )));
     let _ = render(pointer(full, true));
     let full_view = render(pointer(full, false));
-    assert!(text(&full_view, "New.png", 360.0).is_some());
-    assert!(text(&full_view, "Apply split", 410.0).is_none());
+    let bottom = display(&full_view);
+    assert!(text(&full_view, "New.png", bottom).is_some());
+    assert!(text(&full_view, "Apply split", bottom).is_none());
     let tab = text(&full_view, "Split screen", 200.0).unwrap();
     let _ = render(pointer(tab, true));
     let switched = render(pointer(tab, false));
-    assert!(text(&switched, "Left.png", 360.0).is_some());
+    assert!(text(&switched, "Left.png", display(&switched)).is_some());
     assert!(desktop.split);
     assert!(
         matches!(desktop.pending, Some(Layout::Split(left, right)) if left.recent().id == 2 && right.recent().id == 3)
@@ -965,6 +1012,66 @@ fn processing_keeps_playback_cards_in_place_through_all_phases() {
 }
 
 #[test]
+fn media_slots_have_the_shape_of_the_display_area() {
+    use crate::playback::media::Format;
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut desktop = Desktop::with_context(&ctx);
+    desktop.recent.clear();
+    let cases = [
+        (Format::Panorama, false, "Full screen", 2240.0 / 1080.0),
+        (Format::Panorama, true, "Side A", 1120.0 / 1080.0),
+        (Format::Stage, true, "Side B", 720.0 / 720.0),
+        (Format::Holo, false, "Full screen", 640.0 / 480.0),
+        (Format::Turris, false, "Full screen", 1280.0 / 720.0),
+    ];
+    let mut slot_bounds = |format, split, slot: &str| {
+        desktop.display_format = format;
+        desktop.split = split;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(1056.0, 804.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| desktop.render_window(ctx),
+        );
+        let label = format!("{slot} · Choose media");
+        output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find_map(|(_, node)| (node.label() == Some(label.as_str())).then(|| node.bounds()))
+            .flatten()
+            .unwrap_or_else(|| panic!("expected a media slot named {label}"))
+    };
+    for (format, split, slot, aspect) in cases {
+        let bounds = slot_bounds(format, split, slot);
+        // The preview fills the slot inside a 5 point padding.
+        let shown = (bounds.width() - 10.0) / (bounds.height() - 10.0);
+        assert!(
+            (shown - aspect).abs() < 0.01,
+            "{format:?} split={split}: slot aspect {shown}, display aspect {aspect}"
+        );
+        assert!(bounds.height() <= 320.0);
+    }
+    // Switching modes keeps the height, and the two halves side by side have
+    // the shape of the whole display.
+    let full = slot_bounds(Format::Panorama, false, "Full screen");
+    let left = slot_bounds(Format::Panorama, true, "Side A");
+    let right = slot_bounds(Format::Panorama, true, "Side B");
+    assert!((full.height() - left.height()).abs() < 0.5);
+    assert!(left.x1 <= right.x0);
+    let pair = (left.width() - 10.0 + right.width() - 10.0) / (left.height() - 10.0);
+    assert!((pair - 2240.0 / 1080.0).abs() < 0.01);
+}
+
+#[test]
 fn crop_dialog_keeps_done_visible_at_the_right_and_confirms_the_selection() {
     let ctx = egui::Context::default();
     let _desktop = Desktop::with_context(&ctx);
@@ -976,6 +1083,7 @@ fn crop_dialog_keeps_done_visible_at_the_right_and_confirms_the_selection() {
             image: image::RgbaImage::new(480, 270),
             duration: None,
         },
+        [0, 0, 0],
     );
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(700.0, 510.0));
     let input = |events| egui::RawInput {
@@ -1057,5 +1165,99 @@ fn crop_dialog_keeps_done_visible_at_the_right_and_confirms_the_selection() {
         panic!("expected Done to confirm the crop")
     };
     assert_eq!(source.recent.target, Target::HALF);
-    assert!(source.crop.unwrap().left > 2_500);
+    let render::Framing::Crop(crop) = source.framing else {
+        panic!("expected a crop")
+    };
+    assert!(crop.left > 2_500);
+}
+
+#[test]
+fn interface_text_cannot_be_selected() {
+    let ctx = egui::Context::default();
+    let _desktop = Desktop::with_context(&ctx);
+    assert!(!ctx.style().interaction.selectable_labels);
+}
+
+#[test]
+fn fit_mode_picks_the_background_from_the_image() {
+    let ctx = egui::Context::default();
+    let _desktop = Desktop::with_context(&ctx);
+    let teal = image::Rgba([0, 128, 128, 255]);
+    let mut editor = crop::Editor::new(
+        &ctx,
+        PathBuf::from("Media.png"),
+        Target::HALF,
+        render::Preview {
+            image: image::RgbaImage::from_pixel(480, 270, teal),
+            duration: None,
+        },
+        [0, 0, 0],
+    );
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(700.0, 510.0));
+    let run = |editor: &mut crop::Editor, events| {
+        let mut result = None;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| result = editor.show(ctx),
+        );
+        (output, result)
+    };
+    let text_at = |output: &egui::FullOutput, label: &str| {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(egui::Rect::from_min_size(text.pos, text.galley.size()).center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected {label}"))
+    };
+    let click = |at: egui::Pos2| {
+        [true, false].map(|pressed| {
+            vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        })
+    };
+    let _ = run(&mut editor, Vec::new());
+    let (output, _) = run(&mut editor, Vec::new());
+    for events in click(text_at(&output, "Fit to frame")) {
+        let _ = run(&mut editor, events);
+    }
+    let (output, _) = run(&mut editor, Vec::new());
+    for events in click(text_at(&output, "Pick from image")) {
+        let _ = run(&mut editor, events);
+    }
+    // The preview fills the middle of the canvas, so its center is image.
+    let (output, _) = run(&mut editor, Vec::new());
+    let middle = text_at(&output, "Background").y + 150.0;
+    for events in click(egui::pos2(350.0, middle)) {
+        let _ = run(&mut editor, events);
+    }
+    let (output, _) = run(&mut editor, Vec::new());
+    let mut result = None;
+    for events in click(text_at(&output, "Done")) {
+        result = run(&mut editor, events).1;
+    }
+    let Some(Some(source)) = result else {
+        panic!("expected Done to confirm the framing")
+    };
+    assert_eq!(
+        source.framing,
+        render::Framing::Fit {
+            background: [0, 128, 128]
+        }
+    );
 }

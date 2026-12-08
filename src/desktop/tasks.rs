@@ -64,8 +64,6 @@ pub enum Event {
         change: ServiceChange,
         result: Result<()>,
     },
-    ServiceUpgradeStarting,
-    ServiceUpgradeDone(Result<bool>),
 }
 
 #[derive(Clone)]
@@ -189,7 +187,7 @@ fn prepare_and_apply(layout: &Layout<Choice>, host: &mut Host, events: &Events) 
             &source.path,
             false,
             item.target,
-            source.crop,
+            source.framing,
             duration,
             |command| events.spawn_owned(command),
             |fraction| {
@@ -252,7 +250,7 @@ struct Host {
 
 impl Host {
     fn request(&mut self, request: Request, events: &Events) -> Result<Response> {
-        let Some(pid) = service::installed_pid()? else {
+        let Some(pid) = service::running_pid()? else {
             return self.standalone_request(&request, events);
         };
         if matches!(request, Request::Apply { .. } | Request::SetBrightness(_)) {
@@ -461,35 +459,6 @@ pub fn manage_service(change: ServiceChange) -> Result<()> {
         parameters = quoted_argument(command, OsStr::new(&key));
     }
     elevated_service_change(&parameters)
-}
-
-/// Updates an older installed service to this build. Returns whether an
-/// update ran.
-pub fn upgrade_service(events: &Events) -> Result<bool> {
-    if !service::update::needed()? {
-        return Ok(false);
-    }
-    events.send(Event::ServiceUpgradeStarting);
-    match elevated_service_change(OsStr::new("upgrade-service")) {
-        Ok(()) => {}
-        Err(error) if error.kind() == ErrorKind::Canceled => {
-            return Err(Error::new(
-                ErrorKind::Canceled,
-                "Windows service update canceled.",
-            ));
-        }
-        Err(error) => {
-            log::error!("Service update failed. {error}");
-            return Err(
-                "The Windows service could not be updated. Check its status in Settings and try opening RustyKanali again."
-                    .into(),
-            );
-        }
-    }
-    if service::update::needed()? {
-        return Err("Windows still reports an older RustyKanali service executable.".into());
-    }
-    Ok(true)
 }
 
 fn elevated_service_change(parameters: &OsStr) -> Result<()> {

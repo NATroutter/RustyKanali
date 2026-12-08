@@ -1,0 +1,103 @@
+<!--
+  RustyKanali installer. Build it with installer/build.ps1.
+
+  The installer owns the only copy of RustyKanali.exe. The desktop app and
+  the optional Windows service both run that file. The app registers the
+  service itself when the user turns it on, so the installer only stops the
+  service before it replaces the executable and removes it on uninstall.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="RustyKanali"
+    Manufacturer="NATroutter"
+    Version="$(Version)"
+    UpgradeCode="860F17B3-CF23-44F0-A63E-98BA0F0870E3"
+    Scope="perMachine"
+    Compressed="yes"
+    Language="1033">
+    <SummaryInformation Description="RustyKanali installer" />
+
+    <!--
+      The old version is removed after the new one is installed. Both share
+      the Executable component, so the old version's uninstall leaves the file
+      and the service registration in place.
+    -->
+    <MajorUpgrade
+      Schedule="afterInstallExecute"
+      AllowSameVersionUpgrades="yes"
+      DowngradeErrorMessage="A newer version of RustyKanali is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="RustyKanali.ico" SourceFile="$(Icon)" />
+    <Property Id="ARPPRODUCTICON" Value="RustyKanali.ico" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPNOREPAIR" Value="1" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="RustyKanali">
+        <!-- Keep this GUID in every version. Upgrades depend on it. -->
+        <Component Id="Executable" Guid="F050E3CB-5244-49D9-9230-E458C6D6B04F" Bitness="always64">
+          <File Id="RustyKanaliExe" Source="$(Executable)" KeyPath="yes">
+            <Shortcut
+              Id="StartMenuShortcut"
+              Directory="ProgramMenuFolder"
+              Name="RustyKanali"
+              WorkingDirectory="INSTALLFOLDER"
+              Advertise="yes"
+              Icon="RustyKanali.ico" />
+          </File>
+          <!--
+            Older versions of the app created this folder themselves, and
+            Windows Installer keeps folders that it did not create.
+          -->
+          <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+          <!--
+            The service may run this file. Stop it before the file is replaced
+            or removed, and delete the service registration on uninstall.
+          -->
+          <ServiceControl
+            Id="RustyKanaliService"
+            Name="RustyKanali"
+            Stop="both"
+            Remove="uninstall"
+            Wait="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <!--
+      The installer stops the service before it replaces the executable.
+      BeforeInstall records whether the service was running. It runs a copy of
+      the new executable from the Binary table, because the installed file
+      may be missing or too old to know the command. AfterInstall starts the
+      service again when it was running or starts with Windows. A failure in
+      either action must not roll back the installation: the service then
+      starts at the next boot or from the app.
+    -->
+    <Binary Id="InstallHelper" SourceFile="$(Executable)" />
+    <CustomAction
+      Id="BeforeInstall"
+      BinaryRef="InstallHelper"
+      ExeCommand="before-install"
+      Execute="deferred"
+      Impersonate="no"
+      Return="ignore" />
+    <CustomAction
+      Id="AfterInstall"
+      FileRef="RustyKanaliExe"
+      ExeCommand="after-install"
+      Execute="deferred"
+      Impersonate="no"
+      Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="BeforeInstall" Before="StopServices" Condition="NOT REMOVE" />
+      <Custom Action="AfterInstall" Before="InstallFinalize" Condition="NOT REMOVE" />
+    </InstallExecuteSequence>
+
+    <Feature Id="Main" Title="RustyKanali" AllowAbsent="no">
+      <ComponentRef Id="Executable" />
+    </Feature>
+  </Package>
+</Wix>

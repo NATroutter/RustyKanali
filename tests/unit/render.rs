@@ -45,7 +45,7 @@ fn crop_preview_and_split_encode_use_the_selected_source_area() {
         &fixture,
         false,
         Target::HALF,
-        Some(crop),
+        Framing::Crop(crop),
         preview.duration,
         Command::spawn,
         |fraction| progress.push(fraction),
@@ -90,7 +90,16 @@ fn crop_preview_and_split_encode_use_the_selected_source_area() {
         (Format::Turris, false, &fixture, 1280, 720),
     ] {
         let target = Target::new(format, half).unwrap();
-        let media = encode(source, false, target, None, None, Command::spawn, |_| {}).unwrap();
+        let media = encode(
+            source,
+            false,
+            target,
+            Framing::FIT_ON_BLACK,
+            None,
+            Command::spawn,
+            |_| {},
+        )
+        .unwrap();
         let (_, wrapped) = media.wire();
         let metadata_len = u32::from_le_bytes(wrapped[..4].try_into().unwrap()) as usize;
         fs::write(&stream, &wrapped[4 + metadata_len..]).unwrap();

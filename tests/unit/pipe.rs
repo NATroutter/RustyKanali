@@ -6,13 +6,9 @@ use crate::windows::usbprint::{DisplayList, VerifiedDisplay};
 #[test]
 #[ignore = "needs the installed service and a connected display"]
 fn the_installed_service_reports_its_display() {
-    let pid = crate::windows::service::installed_pid()
+    let pid = crate::windows::service::running_pid()
         .unwrap()
         .expect("the service is running");
-    // The test binary has its own build ID, so only the format is checked.
-    let build = call(pid, &Request::BuildId).unwrap().into_build().unwrap();
-    assert!(build.starts_with("RustyKanali "), "{build}");
-    println!("{build}");
     let status = call(pid, &Request::ReadDisplay)
         .unwrap()
         .into_display()
@@ -101,7 +97,7 @@ fn the_server_answers_clients_one_after_another() {
 fn clients_reject_a_pipe_owned_by_another_process() {
     let name = test_pipe("Owner");
     let server = Server::create(&name).unwrap();
-    let error = call_pipe(&name, std::process::id() + 1, &Request::BuildId).unwrap_err();
+    let error = call_pipe(&name, std::process::id() + 1, &Request::ReadDisplay).unwrap_err();
     assert!(error.message().contains("not owned"), "{error}");
     drop(server);
 }

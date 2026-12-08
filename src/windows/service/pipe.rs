@@ -27,7 +27,7 @@ use crate::windows::security::SecurityDescriptor;
 use crate::windows::wide;
 
 /// The version suffix changes whenever the message encoding changes.
-pub const PIPE_NAME: &str = r"\\.\pipe\RustyKanali.Playback.v2";
+pub const PIPE_NAME: &str = r"\\.\pipe\RustyKanali.Playback.v3";
 /// Access that interactive users get: enough to exchange bytes, but not to
 /// create another pipe instance.
 const CLIENT_ACCESS: u32 = SYNCHRONIZE | FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES;

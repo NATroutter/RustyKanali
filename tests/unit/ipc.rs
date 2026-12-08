@@ -29,7 +29,6 @@ fn simple_requests_round_trip() {
         Request::SetBrightness(65),
         Request::ListDisplays,
         Request::SelectDisplay(KEY.into()),
-        Request::BuildId,
     ] {
         let decoded = round_trip_request(&request);
         assert_eq!(decoded.name(), request.name());
@@ -72,9 +71,6 @@ fn malformed_requests_are_rejected() {
 fn every_reply_and_link_message_round_trips() {
     round_trip_message(Message::Reply(Ok(Response::Done)));
     round_trip_message(Message::Reply(Ok(Response::Brightness(40))));
-    round_trip_message(Message::Reply(Ok(Response::Build(
-        "RustyKanali 0.1.0 1".into(),
-    ))));
     round_trip_message(Message::Reply(Ok(Response::Display(DisplayStatus {
         product_id: "1021".into(),
         brightness: 80,

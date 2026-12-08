@@ -22,6 +22,10 @@ pub(in crate::desktop) const TEXT: Color32 = Color32::from_rgb(245, 246, 249);
 const HOVER: Color32 = Color32::from_rgb(34, 37, 46);
 const SELECTED: Color32 = Color32::from_rgb(43, 28, 35);
 const RED_BUTTON: Color32 = Color32::from_rgb(167, 40, 52);
+/// Space between a media slot's border and its preview.
+const SLOT_PADDING: f32 = 5.0;
+/// Media slots taller than this are narrowed to keep their shape.
+const MAX_SLOT_HEIGHT: f32 = 320.0;
 
 pub(super) fn configure_style(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
@@ -48,6 +52,9 @@ pub(super) fn configure_style(ctx: &egui::Context) {
         style.spacing.item_spacing = vec2(10.0, 9.0);
         style.spacing.button_padding = vec2(14.0, 7.0);
         style.spacing.interact_size.y = 36.0;
+        // Labels are interface text. Only toast messages opt back in, so
+        // errors can be copied.
+        style.interaction.selectable_labels = false;
         style
             .text_styles
             .insert(egui::TextStyle::Body, FontId::proportional(14.0));
@@ -199,9 +206,8 @@ impl Desktop {
     fn topbar(&self, ui: &mut Ui) {
         let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::hover());
         let service_color = match self.service {
-            _ if self.service_upgrading => AMBER,
             ServiceState::Running => GREEN,
-            ServiceState::Absent if self.standalone_active => GREEN,
+            ServiceState::Absent | ServiceState::Stopped if self.standalone_active => GREEN,
             ServiceState::Absent => MUTED,
             _ => AMBER,
         };
@@ -211,8 +217,8 @@ impl Desktop {
             Align2::RIGHT_CENTER,
             format!(
                 "Service · {}",
-                if self.service_upgrading {
-                    "Updating"
+                if self.service == ServiceState::Stopped && self.standalone_active {
+                    "Stopped · Standalone"
                 } else {
                     self.service.message()
                 }
@@ -295,15 +301,25 @@ impl Desktop {
                 self.queue_layout(self.split);
             }
             ui.add_space(4.0);
-            let height = (ui.available_width() * 0.19).clamp(116.0, 158.0);
+            // Each slot has the shape of the screen area its media fills. Both
+            // modes use the same height, so the two split slots side by side
+            // have the shape of the whole display.
+            let (width, height) = self.playback_format().dimensions();
+            let aspect = width as f32 / height as f32;
+            let mut room = ui.available_width() - 2.0 * SLOT_PADDING;
+            if supports_split {
+                room -= ui.spacing().item_spacing.x + 2.0 * SLOT_PADDING;
+            }
+            let slot_height = (room / aspect + 2.0 * SLOT_PADDING).min(MAX_SLOT_HEIGHT);
             let media = if self.split {
+                let aspect = aspect / 2.0;
                 ui.columns(2, |columns| {
-                    let left = self.media_slot(&mut columns[0], Slot::Left, height);
-                    let right = self.media_slot(&mut columns[1], Slot::Right, height);
+                    let left = self.media_slot(&mut columns[0], Slot::Left, slot_height, aspect);
+                    let right = self.media_slot(&mut columns[1], Slot::Right, slot_height, aspect);
                     left.union(right)
                 })
             } else {
-                self.media_slot(ui, Slot::Full, height)
+                self.media_slot(ui, Slot::Full, slot_height, aspect)
             };
             if let PlaybackStatus::Working(message, fraction) = &self.playback_status {
                 media_progress(ui, media, message, *fraction);
@@ -313,13 +329,25 @@ impl Desktop {
         card(ui, |ui| self.recent_card(ui));
     }
 
-    fn media_slot(&mut self, ui: &mut Ui, slot: Slot, height: f32) -> Rect {
+    /// Draws a media slot whose preview has the `aspect` ratio of the screen
+    /// area it fills. The slots of a split hug the middle of the card.
+    fn media_slot(&mut self, ui: &mut Ui, slot: Slot, height: f32, aspect: f32) -> Rect {
         let index = slot as usize;
         let name = self.choices[index]
             .as_ref()
             .map(|choice| choice.recent().name.as_str());
-        let (rect, response) =
-            ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
+        let width =
+            ((height - 2.0 * SLOT_PADDING) * aspect + 2.0 * SLOT_PADDING).min(ui.available_width());
+        let align = match slot {
+            Slot::Full => Align::Center,
+            Slot::Left => Align::Max,
+            Slot::Right => Align::Min,
+        };
+        let (rect, response) = ui
+            .with_layout(egui::Layout::top_down(align), |ui| {
+                ui.allocate_exact_size(vec2(width, height), Sense::click())
+            })
+            .inner;
         let response = response.on_hover_cursor(CursorIcon::PointingHand);
         response.widget_info(|| {
             let action = if name.is_some() {
@@ -337,7 +365,7 @@ impl Desktop {
         let surface = if response.hovered() { HOVER } else { INSET };
         p.rect_filled(rect, 9, surface);
         if let Some(texture) = &self.previews[index] {
-            paint_photo(ui, rect.shrink(5.0), texture, true);
+            paint_photo(ui, rect.shrink(SLOT_PADDING), texture, true);
         }
         let processing = matches!(self.playback_status, PlaybackStatus::Working(_, _));
         if let Some(name) = name {

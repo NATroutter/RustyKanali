@@ -95,7 +95,8 @@ mod cli {
             [Some("devices")] => report(devices()),
             [Some("inspect")] => report(watchdog::deadline(INSPECT_DEADLINE, Session::inspect)),
             [Some("service")] => report(service::dispatch()),
-            [Some("upgrade-service")] => report(service::update::apply()),
+            [Some("before-install")] => report(service::before_install()),
+            [Some("after-install")] => report(service::after_install()),
             [Some("list-verified-displays")] => list_verified_displays(),
             [Some("stop")] => report(service::stop_playback()),
             [Some("select-service-display"), _] => {
@@ -234,7 +235,7 @@ mod cli {
     }
 
     fn play(path: &Path, image_only: bool, hold: Hold) -> Result<()> {
-        let service_pid = service::installed_pid()?;
+        let service_pid = service::running_pid()?;
         let format = match windows::connected_format() {
             Ok(format) => format,
             // Several displays are connected. Ask whoever holds the selection.
@@ -256,8 +257,7 @@ mod cli {
                 Hold::UntilStopped => true,
                 Hold::Timed { .. } => {
                     return Err(
-                        "Timed USB diagnostics require the Windows service to be uninstalled."
-                            .into(),
+                        "Timed USB diagnostics require the Windows service to be stopped.".into(),
                     );
                 }
             };

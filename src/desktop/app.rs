@@ -11,11 +11,11 @@ use crate::playback::media::DisplayStatus;
 use crate::playback::{
     ffmpeg::{self, DownloadProgress},
     media::{Format, Layout, Target},
-    render,
+    render::{self, Framing},
 };
-use crate::windows::service::ServiceChange;
 use crate::windows::service::ipc::Link;
 use crate::windows::service::scm::{self, State};
+use crate::windows::service::{self, ServiceChange};
 use crate::windows::usbprint::DisplayList;
 use crate::windows::{DisplayInterface, Model};
 use crate::{settings, windows};
@@ -45,7 +45,7 @@ enum Page {
     About,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ServiceState {
     Absent,
     Starting,
@@ -73,6 +73,12 @@ impl ServiceState {
             Self::Running | Self::Stopped => Some(false),
             _ => None,
         }
+    }
+
+    /// Whether the desktop's own worker drives the display, because no
+    /// service is running.
+    fn standalone(self) -> bool {
+        matches!(self, Self::Absent | Self::Stopped)
     }
 
     fn installed(self) -> bool {
@@ -147,9 +153,10 @@ pub struct Desktop {
     standalone_retry: bool,
     next_refresh: Instant,
     service_busy: bool,
-    service_upgrade_pending: bool,
-    service_upgrading: bool,
     service_autostart: Option<bool>,
+    /// Whether this process runs the copy that the installer put in
+    /// Program Files.
+    installed_copy: bool,
     folder: Option<PathBuf>,
     encoder: Option<PathBuf>,
     automatic_encoder: bool,
@@ -177,6 +184,9 @@ pub struct Desktop {
     recent_offset: f32,
     move_recent: Option<CarouselMotion>,
     crop: Option<CropDialog>,
+    /// Background of the last media fitted to the frame. The next editor
+    /// starts with it.
+    background: [u8; 3],
     next_preview: u64,
     playback_status: PlaybackStatus,
 }
@@ -231,9 +241,8 @@ impl Desktop {
             standalone_retry: true,
             next_refresh: Instant::now(),
             service_busy: false,
-            service_upgrade_pending: true,
-            service_upgrading: false,
             service_autostart: None,
+            installed_copy: service::runs_installed_executable(),
             folder,
             encoder,
             automatic_encoder: settings::automatic_ffmpeg().unwrap_or(true),
@@ -264,6 +273,7 @@ impl Desktop {
             recent_offset: 0.0,
             move_recent: None,
             crop: None,
+            background: [0, 0, 0],
             next_preview: 0,
             playback_status: PlaybackStatus::Idle,
         }
@@ -303,11 +313,12 @@ impl Desktop {
                 .as_ref()
                 .is_ok_and(|devices| !devices.is_empty())
                 && (self.devices.as_ref().is_ok_and(|devices| devices.len() > 1)
-                    || settings::preferred_display(service.installed())
+                    || settings::preferred_display(service == ServiceState::Running)
                         .ok()
                         .flatten()
                         .is_some());
-            self.service = service;
+            let previous = std::mem::replace(&mut self.service, service);
+            self.take_over_playback(previous);
             if let Some(format) = self.connected_format() {
                 self.set_display_format(format);
             }
@@ -317,8 +328,20 @@ impl Desktop {
         self.next_refresh = Instant::now() + Duration::from_secs(2);
     }
 
+    /// Queues the media that the service played for the desktop's worker
+    /// once the service stops or is removed, so playback continues.
+    fn take_over_playback(&mut self, previous: ServiceState) {
+        if self.service.standalone()
+            && matches!(previous, ServiceState::Running | ServiceState::Stopping)
+            && self.pending.is_none()
+            && let Some(active) = &self.active
+        {
+            self.pending = Some(active.as_ref().map(|item| Choice::Cached(item.clone())));
+        }
+    }
+
     fn can_control_display(&self) -> bool {
-        matches!(self.service, ServiceState::Absent | ServiceState::Running)
+        (self.service.standalone() || self.service == ServiceState::Running)
             && self
                 .devices
                 .as_ref()
@@ -379,6 +402,7 @@ impl Desktop {
                                 path,
                                 dialog.target,
                                 preview,
+                                self.background,
                             ))
                         }
                         Err(error) => {
@@ -430,7 +454,7 @@ impl Desktop {
                 }
             }
             Event::StandaloneLink(link) => {
-                if self.service == ServiceState::Absent
+                if self.service.standalone()
                     && !matches!(
                         self.playback_status,
                         PlaybackStatus::Working(..) | PlaybackStatus::Failed(_)
@@ -444,7 +468,7 @@ impl Desktop {
                 }
             }
             Event::StandaloneExited { unexpected } => {
-                if self.service == ServiceState::Absent
+                if self.service.standalone()
                     && matches!(
                         self.playback_status,
                         PlaybackStatus::Playing | PlaybackStatus::Recovering(_)
@@ -591,27 +615,15 @@ impl Desktop {
                 {
                     self.toasts.push(Level::Warning, error.message());
                 } else {
-                    if change == ServiceChange::Stop && result.is_ok() {
+                    // Without media to take over, nothing plays after the
+                    // service stops. Otherwise refresh queued the takeover.
+                    if matches!(change, ServiceChange::Stop | ServiceChange::Uninstall)
+                        && result.is_ok()
+                        && self.pending.is_none()
+                    {
                         self.playback_status = PlaybackStatus::Idle;
                     }
                     self.toasts.result(result, change.success());
-                }
-            }
-            Event::ServiceUpgradeStarting => self.service_upgrading = true,
-            Event::ServiceUpgradeDone(result) => {
-                self.service_busy = false;
-                self.service_upgrading = false;
-                match result {
-                    Ok(false) => {}
-                    Ok(true) => {
-                        self.refresh();
-                        self.read_display |= self.can_control_display();
-                        self.toasts.push(Level::Success, "Windows service updated.");
-                    }
-                    Err(error) => {
-                        self.refresh();
-                        self.toasts.push(Level::Warning, error);
-                    }
                 }
             }
         }
@@ -838,6 +850,9 @@ impl Desktop {
             let slot = dialog.slot;
             self.crop = None;
             if let Some(source) = result {
+                if let Framing::Fit { background } = source.framing {
+                    self.background = background;
+                }
                 self.select(slot, Choice::Source(source));
             }
         }
@@ -863,8 +878,14 @@ impl Desktop {
                 (_, Some(false)) => "Uninstall service",
                 _ => "Manage service",
             };
+            // Only the installed copy can become the service.
+            let blocked = action == Some(true) && !self.installed_copy;
             if ui
-                .add_enabled(action.is_some() && idle, egui::Button::new(title))
+                .add_enabled(
+                    action.is_some() && idle && !blocked,
+                    egui::Button::new(title),
+                )
+                .on_disabled_hover_text(if blocked { service::NOT_INSTALLED } else { "" })
                 .clicked()
                 && let Some(install) = action
             {
@@ -1251,12 +1272,6 @@ fn display_label(displays: &[windows::usbprint::VerifiedDisplay], index: usize) 
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        if std::mem::take(&mut self.service_upgrade_pending) {
-            self.service_busy = true;
-            self.events.work(|events| {
-                events.send(Event::ServiceUpgradeDone(tasks::upgrade_service(&events)))
-            });
-        }
         while let Ok(event) = self.inbox.try_recv() {
             self.event(event);
         }

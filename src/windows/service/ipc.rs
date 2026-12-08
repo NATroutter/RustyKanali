@@ -5,9 +5,10 @@
 //! Both use this encoding. Every message is a one-byte tag, a little-endian
 //! u32 body length, and the body. Strings are a u32 length and UTF-8 bytes.
 //!
-//! The desktop and the host always run the same build: the desktop upgrades
-//! an older service before it talks to it, and the pipe name carries the
-//! protocol version. The encoding therefore needs no compatibility layers.
+//! The desktop and the host always run the same build: the service runs the
+//! installed executable, the installer stops it before replacing that file,
+//! and the pipe name carries the protocol version. The encoding therefore
+//! needs no compatibility layers.
 
 use std::io::{self, Read, Write};
 use std::sync::Arc;
@@ -36,8 +37,6 @@ pub enum Request {
     SetBrightness(u8),
     ListDisplays,
     SelectDisplay(String),
-    /// The host build, so an upgrade can confirm the new service started.
-    BuildId,
 }
 
 mod request_tag {
@@ -48,7 +47,6 @@ mod request_tag {
     pub const SET_BRIGHTNESS: u8 = 5;
     pub const LIST_DISPLAYS: u8 = 6;
     pub const SELECT_DISPLAY: u8 = 7;
-    pub const BUILD_ID: u8 = 8;
 }
 
 impl Request {
@@ -61,7 +59,6 @@ impl Request {
             Self::SetBrightness(_) => "set brightness",
             Self::ListDisplays => "list displays",
             Self::SelectDisplay(_) => "select display",
-            Self::BuildId => "build ID",
         }
     }
 
@@ -86,7 +83,6 @@ impl Request {
                 write_header(&mut output, SELECT_DISPLAY, key.len())?;
                 output.write_all(key.as_bytes())?;
             }
-            Self::BuildId => write_header(&mut output, BUILD_ID, 0)?,
         }
         output.flush()
     }
@@ -148,7 +144,6 @@ impl Request {
                 }
                 Self::SelectDisplay(key)
             }
-            BUILD_ID => expect_size(0).map(|()| Self::BuildId)?,
             _ => return Err(invalid("request")),
         };
         Ok(Some(request))
@@ -162,7 +157,6 @@ pub enum Response {
     Display(DisplayStatus),
     Brightness(u8),
     Displays(DisplayList),
-    Build(String),
 }
 
 impl Response {
@@ -200,13 +194,6 @@ impl Response {
             other => Err(other.unexpected()),
         }
     }
-
-    pub fn into_build(self) -> Result<String> {
-        match self {
-            Self::Build(build) => Ok(build),
-            other => Err(other.unexpected()),
-        }
-    }
 }
 
 /// The state of the USB link that the host keeps for playback.
@@ -232,11 +219,10 @@ mod message_tag {
     pub const DISPLAY: u8 = 2;
     pub const BRIGHTNESS: u8 = 3;
     pub const DISPLAYS: u8 = 4;
-    pub const BUILD: u8 = 5;
-    pub const FAILED: u8 = 6;
-    pub const LINK_READY: u8 = 7;
-    pub const LINK_IDLE: u8 = 8;
-    pub const LINK_RETRYING: u8 = 9;
+    pub const FAILED: u8 = 5;
+    pub const LINK_READY: u8 = 6;
+    pub const LINK_IDLE: u8 = 7;
+    pub const LINK_RETRYING: u8 = 8;
 }
 
 impl Message {
@@ -265,10 +251,6 @@ impl Message {
                     body.text(&display.key);
                 });
                 DISPLAYS
-            }
-            Self::Reply(Ok(Response::Build(build))) => {
-                body.text(build);
-                BUILD
             }
             Self::Reply(Err(error)) => {
                 body.byte(error.kind() as u8);
@@ -333,7 +315,6 @@ impl Message {
                     verified,
                 })))
             }
-            BUILD => Self::Reply(Ok(Response::Build(body.text()?))),
             FAILED => {
                 let kind = ErrorKind::from_code(body.byte()?);
                 Self::Reply(Err(Error::new(kind, body.text()?)))
