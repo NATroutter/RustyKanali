@@ -2,15 +2,19 @@
 //! settings when nothing is selected.
 
 use eframe::egui::{
-    self, Color32, DragValue, Mesh, Pos2, Rect, RichText, Sense, Shape, Slider, Stroke, StrokeKind,
-    Ui, pos2, vec2,
+    self, Color32, Mesh, Pos2, Rect, RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui,
+    emath::Numeric, pos2, vec2,
 };
 
 use super::editor::Editor;
 use super::geometry::ElementRef;
 use super::library::{clock_label, shape_label};
 use super::sensor_picker;
-use crate::desktop::app::view::{ACCENT, AMBER, BORDER, GREEN, INSET, MUTED, TEXT, segmented};
+use super::widgets::{
+    CONTROL_HEIGHT, Icon, LABEL_WIDTH, caps, field, hint, icon_button, kind_icon, number, section,
+    segmented, slider, swatch, tag,
+};
+use crate::desktop::app::view::{ACCENT, AMBER, BORDER, GREEN, INSET, MUTED, TEXT};
 use crate::overlay::model::{
     Align, Anchor, ClockFormat, Direction, Fill, Font, Layout, MAX_ANGLE, MAX_CORNER_RADIUS,
     MAX_LINE_THICKNESS, MAX_OUTLINE, MAX_SHAPES, MAX_STATIC_CHARS, MAX_TEXT_SIZE, MAX_TEXTS,
@@ -21,7 +25,6 @@ use crate::overlay::text::clock;
 use crate::playback::media::Format;
 use crate::sensors::Sensor;
 
-const LABEL_WIDTH: f32 = 70.0;
 const CLOCK_FORMATS: [ClockFormat; 7] = [
     ClockFormat::Time24,
     ClockFormat::Time24Seconds,
@@ -35,6 +38,8 @@ const CLOCK_FORMATS: [ClockFormat; 7] = [
 const GRADIENT_END: Rgb = Rgb(0xf4535b);
 /// The color of a new title.
 const TITLE_COLOR: Rgb = Rgb(0x9da4b2);
+/// Width of the number boxes in the properties panel.
+const NUMBER_WIDTH: f32 = 64.0;
 
 /// What the panel needs besides the layout.
 pub struct PanelContext<'a> {
@@ -75,17 +80,30 @@ pub fn show(
     let mut response = PanelResponse::default();
     let mut action = None;
     match editor.selection {
-        None => layout_section(ui, editor, layout, context, &mut response),
+        None => {
+            title_row(ui, Icon::Grid, MUTED, "Layout", None);
+            body(ui, |ui| {
+                layout_section(ui, editor, layout, context, &mut response);
+            });
+        }
         Some(ElementRef::Text(id)) => {
             if let Some(text) = layout.texts.iter_mut().find(|text| text.id == id) {
-                action = header(ui, text_type(&text.kind), true);
-                text_sections(ui, editor, text, &context, display);
+                let (icon, name) = text_type(&text.kind);
+                action = title_row(ui, icon, GREEN, name, Some(("live", GREEN)));
+                body(ui, |ui| text_sections(ui, editor, text, &context, display));
             }
         }
         Some(ElementRef::Shape(id)) => {
             if let Some(shape) = layout.shapes.iter_mut().find(|shape| shape.id == id) {
-                action = header(ui, shape_label(shape.kind), false);
-                shape_sections(ui, shape, display);
+                let icon = shape_icon(shape.kind);
+                action = title_row(
+                    ui,
+                    icon,
+                    AMBER,
+                    shape_label(shape.kind),
+                    Some(("baked", AMBER)),
+                );
+                body(ui, |ui| shape_sections(ui, shape, display));
             }
         }
     }
@@ -118,66 +136,92 @@ pub fn show(
     response
 }
 
-fn text_type(kind: &TextKind) -> &'static str {
+fn text_type(kind: &TextKind) -> (Icon, &'static str) {
     match kind {
-        TextKind::Sensor { .. } => "Sensor",
-        TextKind::Static { .. } => "Text",
-        TextKind::Clock { .. } => "Clock / date",
+        TextKind::Sensor { .. } => (Icon::Sensor, "Sensor"),
+        TextKind::Static { .. } => (Icon::Text, "Text"),
+        TextKind::Clock { .. } => (Icon::Clock, "Clock / date"),
     }
 }
 
-fn header(ui: &mut Ui, name: &str, live: bool) -> Option<HeaderAction> {
+fn shape_icon(kind: ShapeKind) -> Icon {
+    match kind {
+        ShapeKind::Rectangle { .. } => Icon::Rectangle,
+        ShapeKind::Ellipse => Icon::Ellipse,
+        ShapeKind::Line { .. } => Icon::Line,
+    }
+}
+
+/// The panel heading. Elements get a tag and the duplicate and delete
+/// buttons.
+fn title_row(
+    ui: &mut Ui,
+    icon: Icon,
+    color: Color32,
+    name: &str,
+    label: Option<(&str, Color32)>,
+) -> Option<HeaderAction> {
     let mut action = None;
     ui.horizontal(|ui| {
-        ui.label(RichText::new(name).size(15.0).strong());
-        if live {
-            ui.label(RichText::new("Live").size(11.0).color(GREEN));
-        } else {
-            ui.label(RichText::new("Baked").size(11.0).color(AMBER));
-        }
+        ui.spacing_mut().item_spacing.x = 8.0;
+        kind_icon(ui, icon, color);
+        ui.label(RichText::new(name).size(15.0).strong().color(TEXT));
+        let Some((text, tint)) = label else {
+            ui.add_space(CONTROL_HEIGHT);
+            return;
+        };
+        tag(ui, text, tint);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("Delete").on_hover_text("Del").clicked() {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            if icon_button(ui, Icon::Delete, "Delete (Del)", true, 28.0).clicked() {
                 action = Some(HeaderAction::Delete);
             }
-            if ui
-                .small_button("Duplicate")
-                .on_hover_text("Ctrl+D")
-                .clicked()
-            {
+            if icon_button(ui, Icon::Duplicate, "Duplicate (Ctrl+D)", true, 28.0).clicked() {
                 action = Some(HeaderAction::Duplicate);
             }
         });
     });
+    let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().rect_filled(line, 0, BORDER);
     action
 }
 
-fn section(ui: &mut Ui, title: &str) {
-    ui.add_space(6.0);
-    ui.separator();
-    ui.label(RichText::new(title).size(13.0).strong());
+/// The scrolling part of the panel under the heading.
+fn body(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
+    ScrollArea::vertical()
+        .id_salt("system-info-properties")
+        .auto_shrink([false, false])
+        .max_height(ui.available_height())
+        .show(ui, |ui| {
+            // Room for the scroll bar.
+            ui.set_width(ui.available_width() - 8.0);
+            content(ui);
+            ui.add_space(4.0);
+        });
 }
 
-fn row<R>(ui: &mut Ui, label: &str, content: impl FnOnce(&mut Ui) -> R) -> R {
-    ui.horizontal(|ui| {
-        ui.add_sized(
-            [LABEL_WIDTH, 20.0],
-            egui::Label::new(RichText::new(label).color(MUTED)),
-        );
-        content(ui)
-    })
-    .inner
+/// A select that fills the rest of the row.
+fn select<T: PartialEq + Copy>(ui: &mut Ui, id: &str, value: &mut T, options: &[(T, &str)]) {
+    let current = options
+        .iter()
+        .find(|(option, _)| option == value)
+        .map_or("", |(_, label)| label);
+    egui::ComboBox::from_id_salt(id)
+        .width(ui.available_width())
+        .selected_text(current)
+        .show_ui(ui, |ui| {
+            for (option, label) in options {
+                ui.selectable_value(value, *option, *label);
+            }
+        });
 }
 
-fn hint(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).size(12.0).color(MUTED));
-}
-
-fn color_button(ui: &mut Ui, rgb: &mut Rgb) {
-    let [_, red, green, blue] = rgb.0.to_be_bytes();
-    let mut bytes = [red, green, blue];
-    if egui::color_picker::color_edit_button_srgb(ui, &mut bytes).changed() {
-        *rgb = Rgb(u32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]]));
-    }
+/// A full width button.
+fn wide_button(ui: &mut Ui, text: impl Into<egui::WidgetText>) -> egui::Response {
+    ui.add_sized(
+        [ui.available_width(), CONTROL_HEIGHT],
+        egui::Button::new(text),
+    )
 }
 
 fn color(rgb: Rgb, opacity: u8) -> Color32 {
@@ -194,29 +238,43 @@ fn layout_section(
     response: &mut PanelResponse,
 ) {
     let display = context.format.dimensions();
-    ui.label(RichText::new("Layout").size(15.0).strong());
-    hint(ui, "Select an element to edit it.");
-    ui.add_space(4.0);
-    row(ui, "Display", |ui| {
+    hint(
+        ui,
+        "Select an element on the canvas or in the layers to edit it.",
+    );
+    section(ui, "Display");
+    field(ui, "Display", |ui| {
         ui.label(format!(
             "{} · {} × {}",
             context.display_name, display.0, display.1
         ));
     });
-    row(ui, "Text", |ui| {
-        ui.label(format!("{} / {MAX_TEXTS}", layout.texts.len()));
-    });
-    row(ui, "Shapes", |ui| {
-        ui.label(format!("{} / {MAX_SHAPES}", layout.shapes.len()));
+    field(ui, "Contents", |ui| {
+        ui.label(format!(
+            "{} live text, {} shapes",
+            layout.texts.len(),
+            layout.shapes.len()
+        ))
+        .on_hover_text(format!(
+            "Up to {MAX_TEXTS} live text elements and {MAX_SHAPES} shapes"
+        ));
     });
     section(ui, "Preview");
-    row(ui, "Values", |ui| {
-        let mut placeholder = !editor.preview_live;
-        segmented(ui, 150.0, ["Live", "88"], &mut placeholder);
-        editor.preview_live = !placeholder;
+    field(ui, "Values", |ui| {
+        select(
+            ui,
+            "system-info-values",
+            &mut editor.preview_live,
+            &[(true, "Live sensors"), (false, "Fixed 88 (layout check)")],
+        );
     });
-    row(ui, "Background", |ui| {
-        ui.checkbox(&mut editor.show_media, "Active media");
+    field(ui, "Background", |ui| {
+        select(
+            ui,
+            "system-info-background",
+            &mut editor.show_media,
+            &[(true, "Current media frame"), (false, "Black")],
+        );
     });
     if cfg!(windows) {
         section(ui, "Sensor address");
@@ -229,13 +287,14 @@ fn layout_section(
             .get_or_insert_with(|| context.sensor_source.clone());
         let mut test = false;
         ui.horizontal(|ui| {
-            let field = ui.add(
+            let field = ui.add_sized(
+                [ui.available_width() - 60.0, CONTROL_HEIGHT],
                 egui::TextEdit::singleline(draft)
                     .hint_text(crate::sensors::DEFAULT_SOURCE)
-                    .desired_width(ui.available_width() - 60.0),
+                    .vertical_align(egui::Align::Center),
             );
             test = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-            test |= ui.button("Test").clicked();
+            test |= wide_button(ui, "Test").clicked();
         });
         if test {
             match crate::sensors::check_source(draft.trim()) {
@@ -259,21 +318,28 @@ fn layout_section(
             );
         }
     }
-    section(ui, "File");
-    ui.horizontal(|ui| {
-        response.import = ui
-            .button("Import")
+    section(ui, "Layout file");
+    ui.columns(2, |columns| {
+        response.import = wide_button(&mut columns[0], "Import")
             .on_hover_text("Replace this layout with one from a JSON file")
             .clicked();
-        response.export = ui
-            .button("Export")
+        response.export = wide_button(&mut columns[1], "Export")
             .on_hover_text("Save this layout as a JSON file")
             .clicked();
-        response.reset = ui
-            .button(RichText::new("Reset").color(ACCENT))
-            .on_hover_text("Remove every element of this layout")
-            .clicked();
     });
+    response.reset = ui
+        .add_sized(
+            [ui.available_width(), CONTROL_HEIGHT],
+            egui::Button::new(RichText::new("Reset to empty layout").color(ACCENT))
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.5))),
+        )
+        .on_hover_text("Remove every element of this layout")
+        .clicked();
+    hint(
+        ui,
+        "A layout belongs to one display size. Export it to keep a copy or to move it to another PC.",
+    );
 }
 
 fn text_sections(
@@ -290,32 +356,38 @@ fn text_sections(
             unit,
             title,
         } => {
-            section(ui, "Sensor");
-            sensor_picker::show(ui, metric, &mut editor.sensor_filter, context.sensors);
+            section(ui, "Value");
+            field(ui, "Sensor", |ui| {
+                sensor_picker::show(ui, metric, &mut editor.sensor_filter, context.sensors);
+            });
             if sensor_picker::missing(metric, context.sensors) {
-                ui.label(
-                    RichText::new("Not found on this PC")
-                        .size(12.0)
-                        .color(AMBER),
-                );
+                field(ui, "", |ui| {
+                    ui.label(
+                        RichText::new("Not found on this PC")
+                            .size(12.0)
+                            .color(AMBER),
+                    );
+                });
             }
-            row(ui, "Decimals", |ui| {
-                for value in 0..=3 {
-                    ui.selectable_value(decimals, value, value.to_string());
-                }
+            field(ui, "Decimals", |ui| {
+                number(ui, decimals, 0..=3, NUMBER_WIDTH)
             });
-            row(ui, "Unit", |ui| {
-                for (mode, label) in [
-                    (UnitMode::Auto, "Auto"),
-                    (UnitMode::Hidden, "Hidden"),
-                    (UnitMode::Celsius, "°C"),
-                    (UnitMode::Fahrenheit, "°F"),
-                ] {
-                    ui.selectable_value(unit, mode, label);
-                }
+            field(ui, "Unit", |ui| {
+                select(
+                    ui,
+                    "system-info-unit",
+                    unit,
+                    &[
+                        (UnitMode::Auto, "Auto"),
+                        (UnitMode::Hidden, "Hidden"),
+                        (UnitMode::Celsius, "°C"),
+                        (UnitMode::Fahrenheit, "°F"),
+                    ],
+                );
             });
+            section(ui, "Title");
             let mut shown = title.is_some();
-            row(ui, "Title", |ui| ui.checkbox(&mut shown, "Show"));
+            field(ui, "Show", |ui| ui.checkbox(&mut shown, "Above the value"));
             if shown != title.is_some() {
                 *title = shown.then(|| Title {
                     text: sensor_picker::metric_label(metric, context.sensors),
@@ -324,75 +396,89 @@ fn text_sections(
                 });
             }
             if let Some(title) = title {
-                row(ui, "Text", |ui| {
-                    ui.add(
+                field(ui, "Text", |ui| {
+                    ui.add_sized(
+                        [ui.available_width(), CONTROL_HEIGHT],
                         egui::TextEdit::singleline(&mut title.text)
                             .char_limit(MAX_STATIC_CHARS)
-                            .desired_width(f32::INFINITY),
+                            .vertical_align(egui::Align::Center),
                     );
                 });
-                row(ui, "Size", |ui| {
-                    ui.add(DragValue::new(&mut title.size).range(MIN_TEXT_SIZE..=MAX_TEXT_SIZE));
-                    color_button(ui, &mut title.color);
+                field(ui, "Size", |ui| {
+                    number(
+                        ui,
+                        &mut title.size,
+                        MIN_TEXT_SIZE..=MAX_TEXT_SIZE,
+                        NUMBER_WIDTH,
+                    );
                 });
+                field(ui, "Color", |ui| swatch(ui, &mut title.color));
             }
         }
         TextKind::Static { text } => {
             section(ui, "Text");
-            ui.add(
-                egui::TextEdit::singleline(text)
-                    .char_limit(MAX_STATIC_CHARS)
-                    .desired_width(f32::INFINITY),
-            );
-            hint(
-                ui,
-                &format!("{} / {MAX_STATIC_CHARS}", text.chars().count()),
-            );
+            field(ui, "Text", |ui| {
+                ui.add_sized(
+                    [ui.available_width(), CONTROL_HEIGHT],
+                    egui::TextEdit::singleline(text)
+                        .char_limit(MAX_STATIC_CHARS)
+                        .vertical_align(egui::Align::Center),
+                );
+            });
+            field(ui, "", |ui| {
+                hint(
+                    ui,
+                    &format!("{} of {MAX_STATIC_CHARS} characters", text.chars().count()),
+                );
+            });
         }
         TextKind::Clock { format } => {
             section(ui, "Clock / date");
             let now = chrono::Local::now().naive_local();
-            egui::ComboBox::from_id_salt("system-info-clock")
-                .width(ui.available_width())
-                .selected_text(format!(
-                    "{} · {}",
-                    clock_label(*format),
-                    clock(*format, now)
-                ))
-                .show_ui(ui, |ui| {
-                    for option in CLOCK_FORMATS {
-                        ui.selectable_value(
-                            format,
-                            option,
-                            format!("{} · {}", clock_label(option), clock(option, now)),
-                        );
-                    }
-                });
+            field(ui, "Format", |ui| {
+                egui::ComboBox::from_id_salt("system-info-clock")
+                    .width(ui.available_width())
+                    .selected_text(clock_label(*format))
+                    .show_ui(ui, |ui| {
+                        for option in CLOCK_FORMATS {
+                            ui.selectable_value(
+                                format,
+                                option,
+                                format!("{} · {}", clock_label(option), clock(option, now)),
+                            );
+                        }
+                    });
+            });
+            field(ui, "Shows", |ui| {
+                ui.label(RichText::new(clock(*format, now)).color(MUTED));
+            });
         }
     }
 
     section(ui, "Text style");
-    row(ui, "Font", |ui| {
-        egui::ComboBox::from_id_salt("system-info-font")
-            .selected_text(font_label(text.style.font))
-            .show_ui(ui, |ui| {
-                for font in Font::ALL {
-                    ui.selectable_value(&mut text.style.font, font, font_label(font));
-                }
-            });
+    field(ui, "Font", |ui| {
+        let options = Font::ALL.map(|font| (font, font_label(font)));
+        select(ui, "system-info-font", &mut text.style.font, &options);
     });
-    row(ui, "Size", |ui| {
-        ui.add(DragValue::new(&mut text.style.size).range(MIN_TEXT_SIZE..=MAX_TEXT_SIZE));
-        color_button(ui, &mut text.style.color);
+    field(ui, "Size", |ui| {
+        number(
+            ui,
+            &mut text.style.size,
+            MIN_TEXT_SIZE..=MAX_TEXT_SIZE,
+            NUMBER_WIDTH,
+        );
     });
-    row(ui, "Align", |ui| {
-        for (align, label) in [
-            (Align::Left, "Left"),
-            (Align::Center, "Center"),
-            (Align::Right, "Right"),
-        ] {
-            ui.selectable_value(&mut text.style.align, align, label);
-        }
+    field(ui, "Color", |ui| swatch(ui, &mut text.style.color));
+    field(ui, "Align", |ui| {
+        segmented(
+            ui,
+            &mut text.style.align,
+            &[
+                (Align::Left, "Left"),
+                (Align::Center, "Center"),
+                (Align::Right, "Right"),
+            ],
+        );
     });
 
     section(ui, "Text background");
@@ -402,10 +488,13 @@ fn text_sections(
         TextBackground::Gradient { .. } => 2,
     };
     let mut chosen = kind;
-    ui.horizontal(|ui| {
-        for (index, label) in ["None", "Solid", "Gradient"].into_iter().enumerate() {
-            ui.selectable_value(&mut chosen, index, label);
-        }
+    field(ui, "Type", |ui| {
+        select(
+            ui,
+            "system-info-text-background",
+            &mut chosen,
+            &[(0, "None"), (1, "Solid color"), (2, "Gradient")],
+        );
     });
     if chosen != kind {
         let base = match text.background {
@@ -426,7 +515,7 @@ fn text_sections(
     match &mut text.background {
         TextBackground::None => {}
         TextBackground::Solid { color } => {
-            row(ui, "Color", |ui| color_button(ui, color));
+            field(ui, "Color", |ui| swatch(ui, color));
         }
         TextBackground::Gradient {
             start,
@@ -434,17 +523,25 @@ fn text_sections(
             direction,
         } => {
             let (rect, _) =
-                ui.allocate_exact_size(vec2(ui.available_width(), 14.0), Sense::hover());
+                ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
             let (first, second) = (color(*start, 100), color(*end, 100));
             match direction {
                 Direction::Horizontal => quad(ui, rect, [first, second, second, first]),
                 Direction::Vertical => quad(ui, rect, [first, first, second, second]),
             }
-            row(ui, "Start", |ui| color_button(ui, start));
-            row(ui, "End", |ui| color_button(ui, end));
-            row(ui, "Direction", |ui| {
-                ui.selectable_value(direction, Direction::Horizontal, "Horizontal");
-                ui.selectable_value(direction, Direction::Vertical, "Vertical");
+            ui.painter()
+                .rect_stroke(rect, 4, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
+            field(ui, "Start", |ui| swatch(ui, start));
+            field(ui, "End", |ui| swatch(ui, end));
+            field(ui, "Direction", |ui| {
+                segmented(
+                    ui,
+                    direction,
+                    &[
+                        (Direction::Horizontal, "→ Horizontal"),
+                        (Direction::Vertical, "↓ Vertical"),
+                    ],
+                );
             });
             hint(
                 ui,
@@ -453,56 +550,75 @@ fn text_sections(
         }
     }
 
-    section(ui, "Position");
+    section(ui, "Position (display pixels)");
     position(ui, &mut text.rect, display, true);
 }
 
 fn font_label(font: Font) -> &'static str {
     match font {
-        Font::Regular => "Regular",
-        Font::Bold => "Bold",
-        Font::Medium => "Medium",
-        Font::Light => "Light",
+        Font::Regular => "Roboto Regular",
+        Font::Bold => "Roboto Bold",
+        Font::Medium => "Roboto Medium",
+        Font::Light => "Roboto Light",
     }
 }
 
+/// X, Y, width and height in one row, each with a small label above.
 fn position(ui: &mut Ui, rect: &mut ElementRect, display: (u32, u32), height: bool) {
     let max_x = i32::try_from(display.0).unwrap_or(i32::MAX);
     let max_y = i32::try_from(display.1).unwrap_or(i32::MAX);
-    row(ui, "Position", |ui| {
-        ui.label("X");
-        ui.add(DragValue::new(&mut rect.x).range(0..=max_x));
-        ui.label("Y");
-        ui.add(DragValue::new(&mut rect.y).range(0..=max_y));
-    });
-    row(ui, "Size", |ui| {
-        ui.label("W");
-        ui.add(DragValue::new(&mut rect.width).range(1..=display.0));
+    let columns = if height { 4.0 } else { 3.0 };
+    let spacing = ui.spacing().item_spacing.x;
+    let width = ((ui.available_width() - spacing * (columns - 1.0)) / columns).floor();
+    ui.horizontal(|ui| {
+        cell(ui, "X", &mut rect.x, 0..=max_x, width);
+        cell(ui, "Y", &mut rect.y, 0..=max_y, width);
+        cell(ui, "W", &mut rect.width, 1..=display.0, width);
         if height {
-            ui.label("H");
-            ui.add(DragValue::new(&mut rect.height).range(1..=display.1));
+            cell(ui, "H", &mut rect.height, 1..=display.1, width);
         }
+    });
+}
+
+fn cell<N: Numeric>(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut N,
+    range: std::ops::RangeInclusive<N>,
+    width: f32,
+) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.set_width(width);
+        ui.label(caps(label));
+        number(ui, value, range, width);
     });
 }
 
 fn shape_sections(ui: &mut Ui, shape: &mut ShapeElement, display: (u32, u32)) {
-    section(ui, "Type");
-    let mut kind = shape.kind;
-    ui.horizontal(|ui| {
-        for (option, label) in [
-            (ShapeKind::Rectangle { corner_radius: 24 }, "Rectangle"),
-            (ShapeKind::Ellipse, "Ellipse"),
-            (ShapeKind::Line { thickness: 4 }, "Line"),
-        ] {
-            let selected = std::mem::discriminant(&kind) == std::mem::discriminant(&option);
-            if ui.add(egui::Button::selectable(selected, label)).clicked() && !selected {
-                kind = option;
-            }
-        }
+    section(ui, "Shape");
+    let current = match shape.kind {
+        ShapeKind::Rectangle { .. } => 0,
+        ShapeKind::Ellipse => 1,
+        ShapeKind::Line { .. } => 2,
+    };
+    let mut chosen = current;
+    field(ui, "Shape", |ui| {
+        select(
+            ui,
+            "system-info-shape",
+            &mut chosen,
+            &[(0, "Rectangle"), (1, "Ellipse"), (2, "Line")],
+        );
     });
-    if kind != shape.kind {
-        shape.kind = kind;
-        if matches!(kind, ShapeKind::Line { .. }) && !matches!(shape.fill, Fill::Solid { .. }) {
+    if chosen != current {
+        shape.kind = match chosen {
+            0 => ShapeKind::Rectangle { corner_radius: 24 },
+            1 => ShapeKind::Ellipse,
+            _ => ShapeKind::Line { thickness: 4 },
+        };
+        if matches!(shape.kind, ShapeKind::Line { .. }) && !matches!(shape.fill, Fill::Solid { .. })
+        {
             shape.fill = Fill::Solid {
                 color: Rgb(0xFFFFFF),
                 opacity: 100,
@@ -513,50 +629,69 @@ fn shape_sections(ui: &mut Ui, shape: &mut ShapeElement, display: (u32, u32)) {
     if let ShapeKind::Line { thickness } = &mut shape.kind {
         section(ui, "Line");
         if let Fill::Solid { color, .. } = &mut shape.fill {
-            row(ui, "Color", |ui| color_button(ui, color));
+            field(ui, "Color", |ui| swatch(ui, color));
         }
-        row(ui, "Thickness", |ui| {
-            ui.add(DragValue::new(thickness).range(1..=MAX_LINE_THICKNESS));
+        field(ui, "Thickness", |ui| {
+            slider(ui, thickness, 1..=MAX_LINE_THICKNESS, " px");
         });
-        row(ui, "Opacity", |ui| {
-            ui.add(Slider::new(&mut shape.opacity, 0..=100).suffix(" %"));
+        field(ui, "Opacity", |ui| {
+            slider(ui, &mut shape.opacity, 0..=100, " %");
         });
-        section(ui, "Position");
+        section(ui, "Position (display pixels)");
         position(ui, &mut shape.rect, display, false);
+        baked_hint(ui);
         return;
     }
 
     section(ui, "Fill");
     fill_section(ui, &mut shape.fill);
-    row(ui, "Opacity", |ui| {
-        ui.add(Slider::new(&mut shape.opacity, 0..=100).suffix(" %"));
+    field(ui, "Shape opacity", |ui| {
+        slider(ui, &mut shape.opacity, 0..=100, " %");
     });
 
     section(ui, "Outline");
-    row(ui, "Width", |ui| {
-        ui.add(DragValue::new(&mut shape.outline.width).range(0..=MAX_OUTLINE));
-        color_button(ui, &mut shape.outline.color);
+    field(ui, "Width", |ui| {
+        number(ui, &mut shape.outline.width, 0..=MAX_OUTLINE, NUMBER_WIDTH);
+        ui.label(RichText::new("px").color(MUTED));
     });
+    if shape.outline.width > 0 {
+        field(ui, "Color", |ui| swatch(ui, &mut shape.outline.color));
+    }
     if let ShapeKind::Rectangle { corner_radius } = &mut shape.kind {
-        row(ui, "Corners", |ui| {
-            ui.add(DragValue::new(corner_radius).range(0..=MAX_CORNER_RADIUS));
+        section(ui, "Corners");
+        field(ui, "Radius", |ui| {
+            slider(ui, corner_radius, 0..=MAX_CORNER_RADIUS, " px");
         });
     }
 
-    section(ui, "Position");
+    section(ui, "Position (display pixels)");
     position(ui, &mut shape.rect, display, true);
+    baked_hint(ui);
+}
+
+fn baked_hint(ui: &mut Ui) {
+    ui.add_space(4.0);
+    hint(
+        ui,
+        "Shapes are painted into your media, below the live text. Changes need \"Apply to media\".",
+    );
 }
 
 fn fill_section(ui: &mut Ui, fill: &mut Fill) {
     let kind = fill_kind(fill);
     let mut chosen = kind;
-    ui.horizontal_wrapped(|ui| {
-        for (index, label) in ["None", "Solid", "Linear", "Radial"]
-            .into_iter()
-            .enumerate()
-        {
-            ui.selectable_value(&mut chosen, index, label);
-        }
+    field(ui, "Type", |ui| {
+        select(
+            ui,
+            "system-info-fill",
+            &mut chosen,
+            &[
+                (0, "None"),
+                (1, "Solid color"),
+                (2, "Linear gradient"),
+                (3, "Radial gradient"),
+            ],
+        );
     });
     if chosen != kind {
         *fill = convert_fill(*fill, chosen);
@@ -565,22 +700,24 @@ fn fill_section(ui: &mut Ui, fill: &mut Fill) {
     match fill {
         Fill::None => {}
         Fill::Solid { color, opacity } => {
-            row(ui, "Color", |ui| color_button(ui, color));
-            row(ui, "Opacity", |ui| {
-                ui.add(Slider::new(opacity, 0..=100).suffix(" %"));
+            field(ui, "Color", |ui| swatch(ui, color));
+            field(ui, "Opacity", |ui| {
+                slider(ui, opacity, 0..=100, " %");
             });
         }
         Fill::Linear { start, end, angle } => {
             stops(ui, start, end);
-            swap = ui.button("Swap stops").clicked();
-            row(ui, "Angle", |ui| {
-                ui.add(Slider::new(angle, 0..=MAX_ANGLE).suffix("°"));
+            swap = wide_button(ui, "⇄ Swap start and end").clicked();
+            field(ui, "Angle", |ui| {
+                slider(ui, angle, 0..=MAX_ANGLE, "°");
             });
             ui.horizontal(|ui| {
-                ui.add_space(LABEL_WIDTH + 8.0);
+                ui.add_space(LABEL_WIDTH + ui.spacing().item_spacing.x);
+                ui.spacing_mut().item_spacing.x = 3.0;
+                let size = ((ui.available_width() - 7.0 * 3.0) / 8.0).clamp(16.0, 26.0);
                 for index in 0..8 {
                     let preset = preset_angle(index);
-                    if angle_button(ui, preset, *angle == preset) {
+                    if angle_button(ui, preset, *angle == preset, size) {
                         *angle = preset;
                     }
                 }
@@ -588,8 +725,8 @@ fn fill_section(ui: &mut Ui, fill: &mut Fill) {
         }
         Fill::Radial { start, end, center } => {
             stops(ui, start, end);
-            swap = ui.button("Swap stops").clicked();
-            row(ui, "Center", |ui| anchor_grid(ui, center));
+            swap = wide_button(ui, "⇄ Swap start and end").clicked();
+            field(ui, "Center", |ui| anchor_grid(ui, center));
         }
     }
     if swap {
@@ -654,20 +791,19 @@ fn convert_fill(fill: Fill, kind: usize) -> Fill {
 fn stops(ui: &mut Ui, start: &mut Stop, end: &mut Stop) {
     gradient_preview(ui, *start, *end);
     for (label, stop) in [("Start", start), ("End", end)] {
-        row(ui, label, |ui| {
-            color_button(ui, &mut stop.color);
-            ui.add(Slider::new(&mut stop.position, 0..=100).suffix(" %"))
-                .on_hover_text("Place along the gradient");
+        field(ui, label, |ui| {
+            swatch(ui, &mut stop.color);
+            slider(ui, &mut stop.position, 0..=100, " %").on_hover_text("Place along the gradient");
         });
-        row(ui, "", |ui| {
-            ui.add(Slider::new(&mut stop.opacity, 0..=100).text("opacity"));
+        field(ui, "Opacity", |ui| {
+            slider(ui, &mut stop.opacity, 0..=100, " %");
         });
     }
 }
 
 /// The two stops over a checkerboard, so transparency shows.
 fn gradient_preview(ui: &mut Ui, start: Stop, end: Stop) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
     let painter = ui.painter_at(rect);
     let cell = 6.0;
     let mut y = rect.top();
@@ -718,7 +854,7 @@ fn gradient_preview(ui: &mut Ui, start: Stop, end: Stop) {
         Rect::from_x_y_ranges(right..=rect.right(), rect.y_range()),
         [b, b, b, b],
     );
-    painter.rect_stroke(rect, 0, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
+    painter.rect_stroke(rect, 4, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
 }
 
 /// A rect with corner colors: top left, top right, bottom right, bottom left.
@@ -741,8 +877,8 @@ fn quad(ui: &Ui, rect: Rect, colors: [Color32; 4]) {
 }
 
 /// A button with an arrow at `angle`. Returns whether it was clicked.
-fn angle_button(ui: &mut Ui, angle: u16, selected: bool) -> bool {
-    let (rect, response) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+fn angle_button(ui: &mut Ui, angle: u16, selected: bool, size: f32) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::SelectableLabel,
@@ -754,7 +890,7 @@ fn angle_button(ui: &mut Ui, angle: u16, selected: bool) -> bool {
     let painter = ui.painter();
     painter.rect(
         rect,
-        4,
+        5,
         if selected || response.hovered() {
             INSET
         } else {
@@ -766,13 +902,14 @@ fn angle_button(ui: &mut Ui, angle: u16, selected: bool) -> bool {
     let radians = f32::from(angle).to_radians();
     let direction = vec2(radians.cos(), radians.sin());
     let center = rect.center();
-    let tip = center + direction * 7.0;
+    let reach = size * 0.28;
+    let tip = center + direction * reach;
     let stroke = Stroke::new(1.5_f32, if selected { ACCENT } else { TEXT });
-    painter.line_segment([center - direction * 7.0, tip], stroke);
+    painter.line_segment([center - direction * reach, tip], stroke);
     let side = vec2(-direction.y, direction.x);
     painter.line_segment([tip, tip - direction * 4.0 + side * 3.0], stroke);
     painter.line_segment([tip, tip - direction * 4.0 - side * 3.0], stroke);
-    response.clicked()
+    response.on_hover_text(format!("{angle}°")).clicked()
 }
 
 fn anchor_grid(ui: &mut Ui, center: &mut Anchor) {

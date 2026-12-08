@@ -8,3 +8,4 @@ pub mod library;
 pub mod page;
 pub mod panel;
 pub mod sensor_picker;
+pub mod widgets;

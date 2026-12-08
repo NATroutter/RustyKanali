@@ -1,6 +1,7 @@
 use crate::error::ErrorKind;
 use crate::overlay::text::Values;
 
+use super::super::system_info::canvas::Background;
 use super::super::system_info::page::ApplyState;
 
 /// How long "Shapes applied to the display." stays.
@@ -53,17 +54,46 @@ const FIRMWARE_FONTS: [(&str, &[u8]); 4] = [
     ),
 ];
 
+/// System fonts with symbols such as ✓ that the built-in fonts lack. The
+/// first one found is used.
+const SYMBOL_FONTS: [&str; 3] = [
+    "C:\\Windows\\Fonts\\seguisym.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+];
+
 /// Adds each firmware font as a named family next to the default fonts.
+/// Every family falls back to the default fonts and a system symbol font.
 fn register_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
+    let mut fallback = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(bytes) = SYMBOL_FONTS
+        .iter()
+        .find_map(|path| std::fs::read(path).ok())
+    {
+        fonts.font_data.insert(
+            "symbols".to_owned(),
+            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        fallback.push("symbols".to_owned());
+        for family in fonts.families.values_mut() {
+            family.push("symbols".to_owned());
+        }
+    }
     for (name, bytes) in FIRMWARE_FONTS {
         fonts.font_data.insert(
             name.to_owned(),
             std::sync::Arc::new(egui::FontData::from_static(bytes)),
         );
+        let mut family = vec![name.to_owned()];
+        family.extend(fallback.iter().cloned());
         fonts
             .families
-            .insert(egui::FontFamily::Name(name.into()), vec![name.to_owned()]);
+            .insert(egui::FontFamily::Name(name.into()), family);
     }
     ctx.set_fonts(fonts);
 }
@@ -206,22 +236,16 @@ impl Desktop {
         } else {
             Values::Placeholder
         };
-        // The thumbnail of the active full screen media. Split media has two
-        // pictures, so the canvas stays plain for it.
+        // The thumbnails of the active media, one per side for split media.
         let background = match &self.active {
-            Some(Layout::Full(active)) => {
-                self.recent
-                    .iter()
-                    .find_map(|tile| match (&tile.layout, &tile.images) {
-                        (Layout::Full(item), Layout::Full(Some(texture)))
-                            if item.id == active.id =>
-                        {
-                            Some(texture)
-                        }
-                        _ => None,
-                    })
+            Some(Layout::Full(item)) => {
+                thumbnail(&self.recent, item.id).map_or(Background::None, Background::Full)
             }
-            _ => None,
+            Some(Layout::Split(left, right)) => Background::Split(
+                thumbnail(&self.recent, left.id),
+                thumbnail(&self.recent, right.id),
+            ),
+            None => Background::None,
         };
         let apply = if self.shapes_applying {
             match &self.playback_status {
@@ -1212,6 +1236,19 @@ pub(super) fn load_thumbnail(ctx: &egui::Context, item: &Recent) -> Option<Textu
         ),
         egui::TextureOptions::LINEAR,
     ))
+}
+
+/// The thumbnail of a recent media item, on its own or as one side of a
+/// split.
+fn thumbnail(recent: &[RecentTile], id: u128) -> Option<&TextureHandle> {
+    recent
+        .iter()
+        .find_map(|tile| match (&tile.layout, &tile.images) {
+            (Layout::Full(item), Layout::Full(image)) if item.id == id => image.as_ref(),
+            (Layout::Split(left, _), Layout::Split(image, _)) if left.id == id => image.as_ref(),
+            (Layout::Split(_, right), Layout::Split(_, image)) if right.id == id => image.as_ref(),
+            _ => None,
+        })
 }
 
 fn layout_name(layout: &Layout<Recent>) -> String {

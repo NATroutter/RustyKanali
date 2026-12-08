@@ -4,6 +4,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use chrono::NaiveDateTime;
+
 use eframe::egui::{
     self, Color32, CursorIcon, FontFamily, FontId, Galley, Key, Mesh, Modifiers, Painter, Pos2,
     Rect, Sense, Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, pos2, vec2,
@@ -15,7 +17,7 @@ use super::geometry::{
     resize_rect,
 };
 use super::library::LibraryItem;
-use crate::desktop::app::view::{ACCENT, CANVAS};
+use crate::desktop::app::view::{ACCENT, BORDER, CANVAS};
 use crate::overlay::firmware::{Slot, UNIT_GAP, group_id, label_id, slots};
 use crate::overlay::model::{
     Align, Direction, Layout, Rect as ElementRect, Rgb, TextBackground, TextElement, TextKind,
@@ -23,6 +25,8 @@ use crate::overlay::model::{
 use crate::overlay::shapes::{render_scaled, to_rgba_unpremultiplied};
 use crate::overlay::text::{Values, label_texts};
 
+/// Corner radius of the canvas frame.
+const CORNER: u8 = 6;
 /// Pointer distance in canvas points that grabs a resize handle.
 const HANDLE_REACH: f32 = 8.0;
 const HANDLE_SIZE: f32 = 9.0;
@@ -35,6 +39,25 @@ const MIN_DOT_SPACING: f32 = 6.0;
 /// Every this many grid steps a line is drawn.
 const MAJOR_STEP: u32 = 4;
 
+/// The media picture behind the layout.
+#[derive(Clone, Copy)]
+pub enum Background<'a> {
+    None,
+    Full(&'a TextureHandle),
+    /// Side A on the left half and side B on the right half.
+    Split(Option<&'a TextureHandle>, Option<&'a TextureHandle>),
+}
+
+impl Background<'_> {
+    fn is_some(self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Full(_) => true,
+            Self::Split(left, right) => left.is_some() || right.is_some(),
+        }
+    }
+}
+
 /// Canvas state kept between frames.
 #[derive(Default)]
 pub struct CanvasState {
@@ -42,6 +65,8 @@ pub struct CanvasState {
     last_click: Option<Pos2>,
     last_nudge: Option<Instant>,
     shapes: Option<ShapesTexture>,
+    /// The clock time the preview shows, and when it was taken.
+    clock: Option<(Instant, NaiveDateTime)>,
 }
 
 struct Drag {
@@ -82,8 +107,9 @@ pub fn show(
     editor: &mut Editor,
     layout: &mut Layout,
     display: (u32, u32),
-    background: Option<&TextureHandle>,
+    background: Background<'_>,
     values: Values<'_>,
+    interval: Duration,
 ) -> CanvasResponse {
     let mut result = CanvasResponse::default();
     let width = ui.available_width();
@@ -148,17 +174,30 @@ pub fn show(
 
     // Drawing.
     let painter = ui.painter_at(canvas);
+    painter.rect_filled(canvas, CORNER, CANVAS);
+    let whole = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
     match background {
-        Some(texture) => {
-            painter.image(
-                texture.id(),
-                canvas,
-                Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
+        Background::None => {}
+        Background::Full(texture) => {
+            painter.image(texture.id(), canvas, whole, Color32::WHITE);
         }
-        None => {
-            painter.rect_filled(canvas, 0, CANVAS);
+        Background::Split(left, right) => {
+            let middle = canvas.center().x;
+            let halves = [
+                (
+                    left,
+                    Rect::from_min_max(canvas.min, pos2(middle, canvas.bottom())),
+                ),
+                (
+                    right,
+                    Rect::from_min_max(pos2(middle, canvas.top()), canvas.max),
+                ),
+            ];
+            for (texture, half) in halves {
+                if let Some(texture) = texture {
+                    painter.image(texture.id(), half, whole, Color32::WHITE);
+                }
+            }
         }
     }
     if !editor.hide_shapes && !layout.shapes.is_empty() {
@@ -174,13 +213,19 @@ pub fn show(
         paint_grid(&painter, canvas, display, editor.grid);
     }
     if !editor.hide_texts {
-        paint_texts(&painter, layout, canvas, display, values);
+        let (now, until_next) = preview_clock(
+            &mut editor.canvas.clock,
+            Instant::now(),
+            chrono::Local::now().naive_local(),
+            interval,
+        );
+        paint_texts(&painter, layout, canvas, display, values, now);
         if layout
             .texts
             .iter()
             .any(|text| matches!(text.kind, TextKind::Clock { .. }))
         {
-            ui.ctx().request_repaint_after(Duration::from_secs(1));
+            ui.ctx().request_repaint_after(until_next);
         }
     }
     let hovered = response
@@ -216,10 +261,26 @@ pub fn show(
             );
         }
     }
-    let dropping = response.dnd_hover_payload::<LibraryItem>().is_some();
-    if dropping {
-        painter.rect_stroke(canvas, 0, Stroke::new(2.0_f32, ACCENT), StrokeKind::Inside);
+    if background.is_some() {
+        painter.text(
+            canvas.left_bottom() + vec2(8.0, -6.0),
+            egui::Align2::LEFT_BOTTOM,
+            "Background: frame from current media",
+            FontId::proportional(11.0),
+            Color32::from_white_alpha(140),
+        );
     }
+    let dropping = response.dnd_hover_payload::<LibraryItem>().is_some();
+    painter.rect_stroke(
+        canvas,
+        CORNER,
+        if dropping {
+            Stroke::new(2.0_f32, ACCENT)
+        } else {
+            Stroke::new(1.0_f32, BORDER)
+        },
+        StrokeKind::Inside,
+    );
 
     // Cursor.
     if let Some(pointer) = response.hover_pos() {
@@ -553,6 +614,29 @@ fn paint_grid(painter: &Painter, canvas: Rect, display: (u32, u32), grid: u32) {
     ));
 }
 
+/// The clock time that the preview shows, and the time until it moves.
+/// Like the display, the preview clock moves once per update interval.
+fn preview_clock(
+    held: &mut Option<(Instant, NaiveDateTime)>,
+    instant: Instant,
+    time: NaiveDateTime,
+    interval: Duration,
+) -> (NaiveDateTime, Duration) {
+    let (since, shown) = match *held {
+        Some((since, shown)) if instant.saturating_duration_since(since) < interval => {
+            (since, shown)
+        }
+        _ => {
+            *held = Some((instant, time));
+            (instant, time)
+        }
+    };
+    (
+        shown,
+        interval.saturating_sub(instant.saturating_duration_since(since)),
+    )
+}
+
 /// Draws the labels the way the firmware lays them out: lines from the top
 /// of the element, labels of a line side by side with the unit gap between
 /// them, aligned inside the element width.
@@ -562,9 +646,9 @@ fn paint_texts(
     canvas: Rect,
     display: (u32, u32),
     values: Values<'_>,
+    now: NaiveDateTime,
 ) {
     let scale = canvas.width() / display.0 as f32;
-    let now = chrono::Local::now().naive_local();
     let texts = label_texts(layout, values, now);
     for (index, element) in layout.texts.iter().enumerate() {
         let group = group_id(index);
@@ -676,6 +760,31 @@ mod tests {
     use super::*;
 
     const DISPLAY: (u32, u32) = (2240, 1080);
+
+    #[test]
+    fn the_preview_clock_moves_once_per_interval() {
+        let start = Instant::now();
+        let time = |second| {
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 8)
+                .unwrap()
+                .and_hms_opt(21, 0, second)
+                .unwrap()
+        };
+        let interval = Duration::from_secs(5);
+        let mut held = None;
+        assert_eq!(
+            preview_clock(&mut held, start, time(0), interval),
+            (time(0), interval)
+        );
+        assert_eq!(
+            preview_clock(&mut held, start + Duration::from_secs(3), time(3), interval),
+            (time(0), Duration::from_secs(2))
+        );
+        assert_eq!(
+            preview_clock(&mut held, start + Duration::from_secs(5), time(5), interval),
+            (time(5), interval)
+        );
+    }
 
     /// A text at (880, 480) and a rectangle at (920, 420).
     fn layout() -> (Layout, ElementRef, ElementRef) {

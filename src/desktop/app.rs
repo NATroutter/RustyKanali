@@ -271,10 +271,16 @@ impl Desktop {
             .as_ref()
             .and_then(|path| path.parent().map(PathBuf::from))
             .or_else(|| settings::default_install_folder().ok());
-        let system_info = settings::system_info().unwrap_or_else(|error| {
-            log::warn!("Could not read the system info settings. {error}");
+        // Tests start with System info off, so the user's settings cannot
+        // add overlay work to what a test dispatches.
+        let system_info = if cfg!(test) {
             SystemInfo::default()
-        });
+        } else {
+            settings::system_info().unwrap_or_else(|error| {
+                log::warn!("Could not read the system info settings. {error}");
+                SystemInfo::default()
+            })
+        };
         Self {
             logo,
             page: Page::Playback,
