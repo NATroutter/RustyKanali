@@ -44,8 +44,12 @@ jobs:
       - name: Check formatting
         if: matrix.arch == 'x64'
         run: cargo fmt --check
+      # Build scripts and proc macros run on the x64 runner, so a cross
+      # build needs the host's crates too before it works offline.
       - name: Fetch Windows dependencies
-        run: cargo fetch --locked --target ${{ matrix.target }}
+        run: |
+          cargo fetch --locked --target ${{ matrix.target }}
+          cargo fetch --locked --target x86_64-pc-windows-msvc
       - name: Lint
         run: cargo clippy --locked --offline --all-targets --target ${{ matrix.target }} -- -D warnings
       - name: Test

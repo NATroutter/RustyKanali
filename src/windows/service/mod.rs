@@ -94,6 +94,7 @@ pub fn before_install() -> Result<()> {
 /// before it replaces the executable. Starts it again when it was running
 /// before the installer or starts with Windows.
 pub fn after_install() -> Result<()> {
+    restore_start_menu_shortcut();
     let Some(state) = scm::state()? else {
         return Ok(());
     };
@@ -106,6 +107,35 @@ pub fn after_install() -> Result<()> {
         registry::set_resume_after_install(false).context("Could not save the service state.")?;
     }
     Ok(())
+}
+
+/// Versions up to 0.2.0 made an advertised Start menu shortcut of the same
+/// name. Removing such a version after an upgrade deletes the new shortcut
+/// too. This runs after that removal, so it makes the shortcut again when
+/// the user asked for one and it is gone.
+fn restore_start_menu_shortcut() {
+    match registry::start_menu_shortcut_wanted() {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => {
+            log::warn!("Could not read the shortcut choice. {error}");
+            return;
+        }
+    }
+    let programs = match crate::settings::common_programs() {
+        Ok(programs) => programs,
+        Err(error) => {
+            log::warn!("Could not locate the Start menu. {error}");
+            return;
+        }
+    };
+    if programs.join("RustyKanali.lnk").exists() {
+        return;
+    }
+    match crate::windows::shortcut::create(&programs) {
+        Ok(path) => log::info!("Made the Start menu shortcut again at {}.", path.display()),
+        Err(error) => log::warn!("Could not make the Start menu shortcut. {error}"),
+    }
 }
 
 fn configure(preferred: Option<&str>) -> Result<()> {

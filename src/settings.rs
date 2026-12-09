@@ -458,6 +458,13 @@ pub fn set_preferred_display_at(directory: &Path, key: &str) -> io::Result<()> {
     })
 }
 
+/// The Start menu programs folder of every user.
+#[cfg(windows)]
+pub fn common_programs() -> io::Result<PathBuf> {
+    use windows_sys::Win32::UI::Shell::FOLDERID_CommonPrograms;
+    known_folder(&FOLDERID_CommonPrograms)
+}
+
 #[cfg(windows)]
 pub fn program_files() -> io::Result<PathBuf> {
     use windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles;

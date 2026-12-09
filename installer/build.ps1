@@ -51,17 +51,43 @@ try {
     $output = Join-Path $root "target\installer\RustyKanali-$version-$Arch.msi"
     New-Item -ItemType Directory -Force (Split-Path $output) | Out-Null
 
+    # The licence page shows LICENSE, which the dialog needs as RTF.
+    $license = Join-Path (Split-Path $output) 'License.rtf'
+    $rtf = [System.Text.StringBuilder]::new()
+    [void]$rtf.Append('{\rtf1\ansi\deff0{\fonttbl{\f0\fmodern Consolas;}}\fs16 ')
+    foreach ($line in Get-Content (Join-Path $root 'LICENSE') -Encoding utf8) {
+        foreach ($char in $line.ToCharArray()) {
+            $code = [int]$char
+            if ($char -eq '\' -or $char -eq '{' -or $char -eq '}') {
+                [void]$rtf.Append('\').Append($char)
+            } elseif ($code -gt 127) {
+                [void]$rtf.Append("\u$code?")
+            } else {
+                [void]$rtf.Append($char)
+            }
+        }
+        [void]$rtf.Append("\par`n")
+    }
+    [void]$rtf.Append('}')
+    Set-Content -Path $license -Value $rtf.ToString() -Encoding ascii -NoNewline
+
     dotnet tool restore
     if ($LASTEXITCODE -ne 0) { throw 'dotnet tool restore failed.' }
+
+    # The dialogs come from the WiX UI extension, the same version as WiX.
+    dotnet tool run wix -- extension add -g -acceptEula wix7 WixToolset.UI.wixext/7.0.1
+    if ($LASTEXITCODE -ne 0) { throw 'Adding the WiX UI extension failed.' }
 
     # The project maintainer accepted the WiX Toolset v7 EULA (Open Source
     # Maintenance Fee, https://wixtoolset.org/osmf/) for builds of this project.
     dotnet tool run wix -- build (Join-Path $PSScriptRoot 'RustyKanali.wxs') `
         -acceptEula wix7 `
         -arch $Arch `
+        -ext WixToolset.UI.wixext `
         -d "Version=$msiVersion" `
         -d "Executable=$executable" `
         -d "Icon=$(Join-Path $root 'assets\branding\icon.ico')" `
+        -d "License=$license" `
         -o $output
     if ($LASTEXITCODE -ne 0) { throw 'wix build failed.' }
 

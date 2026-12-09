@@ -6,7 +6,8 @@
   service itself when the user turns it on, so the installer only stops the
   service before it replaces the executable and removes it on uninstall.
 -->
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package
     Name="RustyKanali"
     Manufacturer="NATroutter"
@@ -30,22 +31,37 @@
 
     <Icon Id="RustyKanali.ico" SourceFile="$(Icon)" />
     <Property Id="ARPPRODUCTICON" Value="RustyKanali.ico" />
-    <Property Id="ARPNOMODIFY" Value="1" />
+    <!-- WixUI_InstallDir sets ARPNOMODIFY itself. -->
     <Property Id="ARPNOREPAIR" Value="1" />
+
+    <!--
+      The shortcut choices of an earlier install. Each shortcut component
+      writes its value only when it is installed, and Installed is always
+      written, so a missing shortcut value after an install means the user
+      turned that shortcut off. Secure, so the elevated install sees the
+      choices made in the dialogs.
+    -->
+    <Property Id="PREVIOUSINSTALL" Secure="yes">
+      <RegistrySearch Id="PreviousInstall" Root="HKLM" Key="SOFTWARE\RustyKanali"
+        Name="Installed" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="STARTMENUSHORTCUT" Secure="yes">
+      <RegistrySearch Id="PreviousStartMenu" Root="HKLM" Key="SOFTWARE\RustyKanali"
+        Name="StartMenuShortcut" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="DESKTOPSHORTCUT" Secure="yes">
+      <RegistrySearch Id="PreviousDesktop" Root="HKLM" Key="SOFTWARE\RustyKanali"
+        Name="DesktopShortcut" Type="raw" Bitness="always64" />
+    </Property>
+    <!-- A first install, and an upgrade from 0.2.0 or older, gets a Start menu shortcut. -->
+    <SetProperty Id="STARTMENUSHORTCUT" Value="1" After="AppSearch" Sequence="both"
+      Condition="NOT PREVIOUSINSTALL" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="RustyKanali">
         <!-- Keep this GUID in every version. Upgrades depend on it. -->
         <Component Id="Executable" Guid="F050E3CB-5244-49D9-9230-E458C6D6B04F" Bitness="always64">
-          <File Id="RustyKanaliExe" Source="$(Executable)" KeyPath="yes">
-            <Shortcut
-              Id="StartMenuShortcut"
-              Directory="ProgramMenuFolder"
-              Name="RustyKanali"
-              WorkingDirectory="INSTALLFOLDER"
-              Advertise="yes"
-              Icon="RustyKanali.ico" />
-          </File>
+          <File Id="RustyKanaliExe" Source="$(Executable)" KeyPath="yes" />
           <!--
             Older versions of the app created this folder themselves, and
             Windows Installer keeps folders that it did not create.
@@ -65,7 +81,42 @@
       </Directory>
     </StandardDirectory>
 
-    <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="ProgramMenuFolder">
+      <!--
+        Always installed. Versions up to 0.2.0 kept an advertised Start menu
+        shortcut in the Executable component, which an upgrade does not
+        remove, so it is removed here by name before the new one is made.
+      -->
+      <Component Id="Settings" Bitness="always64">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\RustyKanali" Name="Installed"
+          Type="string" Value="1" KeyPath="yes" />
+        <RemoveFile Id="OldStartMenuShortcut" Name="RustyKanali.lnk" On="install" />
+        <RemoveRegistryKey Root="HKLM" Key="SOFTWARE\RustyKanali" Action="removeOnUninstall" />
+      </Component>
+      <Component Id="StartMenuShortcut" Condition="STARTMENUSHORTCUT" Bitness="always64">
+        <Shortcut
+          Id="StartMenuShortcut"
+          Name="RustyKanali"
+          Target="[#RustyKanaliExe]"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="RustyKanali.ico" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\RustyKanali" Name="StartMenuShortcut"
+          Type="string" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder">
+      <Component Id="DesktopShortcut" Condition="DESKTOPSHORTCUT" Bitness="always64">
+        <Shortcut
+          Id="DesktopShortcut"
+          Name="RustyKanali"
+          Target="[#RustyKanaliExe]"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="RustyKanali.ico" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\RustyKanali" Name="DesktopShortcut"
+          Type="string" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
 
     <!--
       The installer stops the service before it replaces the executable.
@@ -96,8 +147,64 @@
       <Custom Action="AfterInstall" Before="InstallFinalize" Condition="NOT REMOVE" />
     </InstallExecuteSequence>
 
+    <!--
+      Dialogs: Welcome, Licence, Options, Ready, Progress, Finish. They come
+      from WixUI_InstallDir, whose folder page is skipped: the install folder
+      stays in Program Files, the only place the service may run from.
+    -->
+    <WixVariable Id="WixUILicenseRtf" Value="$(License)" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch RustyKanali" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <!-- Runs in the dialog sequence, so as the user and not elevated. -->
+    <CustomAction
+      Id="LaunchApplication"
+      FileRef="RustyKanaliExe"
+      ExeCommand=""
+      Impersonate="yes"
+      Return="asyncNoWait" />
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <UI>
+      <!-- A later Order wins over the same event of WixUI_InstallDir. -->
+      <Publish Dialog="LicenseAgreementDlg" Control="Next" Event="NewDialog" Value="OptionsDlg"
+        Order="10" Condition="LicenseAccepted = &quot;1&quot;" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="OptionsDlg"
+        Order="10" Condition="NOT Installed" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchApplication"
+        Order="10" Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed" />
+
+      <Dialog Id="OptionsDlg" Width="370" Height="270" Title="!(loc.InstallDirDlg_Title)">
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44"
+          TabSkip="no" Text="!(loc.InstallDirDlgBannerBitmap)" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="200" Height="15"
+          Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}Shortcuts" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="280" Height="15"
+          Transparent="yes" NoPrefix="yes" Text="Choose where RustyKanali adds shortcuts." />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="StartMenu" Type="CheckBox" X="20" Y="62" Width="330" Height="18"
+          Property="STARTMENUSHORTCUT" CheckBoxValue="1" Text="Create a Start menu shortcut" />
+        <Control Id="Desktop" Type="CheckBox" X="20" Y="86" Width="330" Height="18"
+          Property="DESKTOPSHORTCUT" CheckBoxValue="1" Text="Create a desktop shortcut" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17"
+          Text="!(loc.WixUIBack)">
+          <Publish Event="NewDialog" Value="LicenseAgreementDlg" />
+        </Control>
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17"
+          Default="yes" Text="!(loc.WixUINext)">
+          <Publish Event="NewDialog" Value="VerifyReadyDlg" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17"
+          Cancel="yes" Text="!(loc.WixUICancel)">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+    </UI>
+
     <Feature Id="Main" Title="RustyKanali" AllowAbsent="no">
       <ComponentRef Id="Executable" />
+      <ComponentRef Id="Settings" />
+      <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="DesktopShortcut" />
     </Feature>
   </Package>
 </Wix>

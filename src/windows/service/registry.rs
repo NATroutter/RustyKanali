@@ -143,6 +143,27 @@ pub fn resume_after_install() -> io::Result<bool> {
     Ok(value != 0)
 }
 
+/// Whether the installer was told to make a Start menu shortcut. The
+/// installer writes the value only then.
+pub fn start_menu_shortcut_wanted() -> io::Result<bool> {
+    let code = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!(r"SOFTWARE\RustyKanali"),
+            w!("StartMenuShortcut"),
+            RRF_RT_REG_SZ,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    };
+    if code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND {
+        return Ok(false);
+    }
+    status(code)?;
+    Ok(true)
+}
+
 fn open_for_writing() -> io::Result<RegistryKey> {
     let mut handle = ptr::null_mut();
     status(unsafe {
