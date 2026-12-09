@@ -8,6 +8,7 @@ use eframe::egui::{
 };
 
 use super::canvas::{self, Background};
+use super::dropdown::{self, Look};
 use super::editor::Editor;
 use super::geometry::ElementRef;
 use super::history::History;
@@ -601,14 +602,14 @@ fn canvas_bar(ui: &mut Ui, editor: &mut Editor, display_name: &str, display: (u3
                     MUTED,
                 );
                 ui.label(RichText::new("Grid").size(12.0).color(MUTED));
-                egui::ComboBox::from_id_salt("system-info-grid")
-                    .width(64.0)
-                    .selected_text(format!("{} px", editor.grid))
-                    .show_ui(ui, |ui| {
-                        for grid in GRIDS {
-                            ui.selectable_value(&mut editor.grid, grid, format!("{grid} px"));
-                        }
-                    });
+                let labels = GRIDS.map(|grid| format!("{grid} px"));
+                let options: Vec<_> = GRIDS
+                    .iter()
+                    .zip(&labels)
+                    .map(|(grid, label)| (*grid, label.as_str()))
+                    .collect();
+                let grid = &mut editor.grid;
+                dropdown::select(ui, "system-info-grid", grid, &options, 66.0, Look::Inline);
                 ui.add_space(6.0);
                 ui.checkbox(&mut editor.snap, RichText::new("Snap").size(12.0))
                     .on_hover_text("Hold Alt while dragging to place freely");
@@ -725,17 +726,21 @@ fn header_controls(
     });
     pill(ui, |ui| {
         ui.label(RichText::new("Update every").color(MUTED));
-        let mut interval = info.interval_seconds;
-        egui::ComboBox::from_id_salt("system-info-interval")
-            .width(54.0)
-            .selected_text(format!("{interval} s"))
-            .show_ui(ui, |ui| {
-                for seconds in INTERVALS {
-                    ui.selectable_value(&mut interval, seconds, format!("{seconds} s"));
-                }
-            });
-        if interval != info.interval_seconds {
-            info.interval_seconds = interval;
+        let labels = INTERVALS.map(|seconds| format!("{seconds} s"));
+        let options: Vec<_> = INTERVALS
+            .iter()
+            .zip(&labels)
+            .map(|(seconds, label)| (*seconds, label.as_str()))
+            .collect();
+        let interval = &mut info.interval_seconds;
+        if dropdown::select(
+            ui,
+            "system-info-interval",
+            interval,
+            &options,
+            58.0,
+            Look::Inline,
+        ) {
             action.settings = true;
         }
     });

@@ -2,6 +2,7 @@
 
 pub mod canvas;
 pub mod color_picker;
+pub mod dropdown;
 pub mod editor;
 pub mod geometry;
 pub mod history;

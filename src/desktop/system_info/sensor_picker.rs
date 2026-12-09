@@ -1,11 +1,15 @@
 //! The sensor picker: common metrics first, then every sensor by hardware.
 
-use eframe::egui::{self, Align, RichText, Ui};
+use eframe::egui::{RichText, Ui};
 
+use super::dropdown::{Look, dropdown, heading, list, option, search};
 use crate::desktop::app::view::MUTED;
 use crate::overlay::model::UnitMode;
 use crate::overlay::text::format_value;
 use crate::sensors::{Reading, Sensor, common};
+
+/// The open list is wider than the field, so names and values fit.
+const LIST_WIDTH: f32 = 340.0;
 
 /// The raw sensors grouped by hardware name, both sorted by name. Common
 /// metrics are left out because the picker lists them on their own.
@@ -67,70 +71,68 @@ fn value_text(sensor: &Sensor) -> Option<String> {
 /// Shows the picker. Returns whether the metric changed.
 pub fn show(ui: &mut Ui, metric: &mut String, filter: &mut String, sensors: &[Sensor]) -> bool {
     let mut changed = false;
-    egui::ComboBox::from_id_salt("system-info-sensor")
-        .width(ui.available_width())
-        .height(420.0)
-        .selected_text(metric_label(metric, sensors))
-        .show_ui(ui, |ui| {
-            ui.add(
-                egui::TextEdit::singleline(filter)
-                    .hint_text("Search sensors")
-                    .desired_width(f32::INFINITY),
-            );
+    let width = ui.available_width();
+    let current = metric_label(metric, sensors);
+    dropdown(
+        ui,
+        "system-info-sensor",
+        current,
+        width,
+        LIST_WIDTH,
+        Look::Field,
+        |ui| {
+            search(ui, filter, "Search sensors");
             let needle = filter.to_lowercase();
             let matches = |text: &str| needle.is_empty() || text.to_lowercase().contains(&needle);
-            ui.label(RichText::new("Common").size(12.0).strong().color(MUTED));
-            for (id, label) in common::METRICS {
-                if !matches(label) {
-                    continue;
-                }
-                let sensor = sensors.iter().find(|sensor| sensor.id == *id);
-                if row(ui, label, sensor, metric == id) {
-                    *metric = (*id).to_owned();
-                    changed = true;
-                }
-            }
-            let groups = picker_groups(sensors);
-            if !groups.is_empty() {
-                ui.separator();
-                ui.label(
-                    RichText::new("All sensors")
-                        .size(12.0)
-                        .strong()
-                        .color(MUTED),
-                );
-            }
-            for (hardware, list) in groups {
-                let shown: Vec<_> = list
-                    .into_iter()
-                    .filter(|sensor| matches(&sensor.name) || matches(&hardware))
+            let mut found = false;
+            list(ui, |ui| {
+                let common: Vec<_> = common::METRICS
+                    .iter()
+                    .filter(|(_, label)| matches(label))
                     .collect();
-                if shown.is_empty() {
-                    continue;
+                if !common.is_empty() {
+                    heading(ui, "Common");
                 }
-                ui.label(RichText::new(&hardware).size(12.0).color(MUTED));
-                for sensor in shown {
-                    if row(ui, &sensor.name, Some(sensor), *metric == sensor.id) {
-                        metric.clone_from(&sensor.id);
+                for (id, label) in common {
+                    found = true;
+                    let value = sensors
+                        .iter()
+                        .find(|sensor| sensor.id == *id)
+                        .and_then(value_text);
+                    if option(ui, metric == id, label, value.as_deref()) {
+                        *metric = (*id).to_owned();
                         changed = true;
                     }
                 }
-            }
-        });
-    changed
-}
-
-fn row(ui: &mut Ui, label: &str, sensor: Option<&Sensor>, selected: bool) -> bool {
-    ui.horizontal(|ui| {
-        let clicked = ui.add(egui::Button::selectable(selected, label)).clicked();
-        if let Some(value) = sensor.and_then(value_text) {
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(value).monospace().color(MUTED));
+                for (hardware, group) in picker_groups(sensors) {
+                    let shown: Vec<_> = group
+                        .into_iter()
+                        .filter(|sensor| matches(&sensor.name) || matches(&hardware))
+                        .collect();
+                    if shown.is_empty() {
+                        continue;
+                    }
+                    heading(ui, &hardware);
+                    for sensor in shown {
+                        found = true;
+                        let value = value_text(sensor);
+                        if option(ui, *metric == sensor.id, &sensor.name, value.as_deref()) {
+                            metric.clone_from(&sensor.id);
+                            changed = true;
+                        }
+                    }
+                }
+                if !found {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("No sensor matches the search.").color(MUTED));
+                    });
+                }
             });
-        }
-        clicked
-    })
-    .inner
+        },
+    );
+    changed
 }
 
 #[cfg(test)]

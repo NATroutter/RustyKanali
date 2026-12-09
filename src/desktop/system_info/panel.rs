@@ -6,6 +6,7 @@ use eframe::egui::{
     emath::Numeric, pos2, vec2,
 };
 
+use super::dropdown::{self, Look};
 use super::editor::Editor;
 use super::geometry::ElementRef;
 use super::library::{clock_label, shape_label};
@@ -203,18 +204,8 @@ fn body(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
 
 /// A select that fills the rest of the row.
 fn select<T: PartialEq + Copy>(ui: &mut Ui, id: &str, value: &mut T, options: &[(T, &str)]) {
-    let current = options
-        .iter()
-        .find(|(option, _)| option == value)
-        .map_or("", |(_, label)| label);
-    egui::ComboBox::from_id_salt(id)
-        .width(ui.available_width())
-        .selected_text(current)
-        .show_ui(ui, |ui| {
-            for (option, label) in options {
-                ui.selectable_value(value, *option, *label);
-            }
-        });
+    let width = ui.available_width();
+    dropdown::select(ui, id, value, options, width, Look::Field);
 }
 
 /// A full width button.
@@ -437,18 +428,27 @@ fn text_sections(
             section(ui, "Clock / date");
             let now = chrono::Local::now().naive_local();
             field(ui, "Format", |ui| {
-                egui::ComboBox::from_id_salt("system-info-clock")
-                    .width(ui.available_width())
-                    .selected_text(clock_label(*format))
-                    .show_ui(ui, |ui| {
-                        for option in CLOCK_FORMATS {
-                            ui.selectable_value(
-                                format,
-                                option,
-                                format!("{} · {}", clock_label(option), clock(option, now)),
-                            );
-                        }
-                    });
+                let width = ui.available_width();
+                let current = clock_label(*format);
+                dropdown::dropdown(
+                    ui,
+                    "system-info-clock",
+                    current,
+                    width,
+                    dropdown::MIN_LIST_WIDTH,
+                    Look::Field,
+                    |ui| {
+                        dropdown::list(ui, |ui| {
+                            for option in CLOCK_FORMATS {
+                                let example = clock(option, now);
+                                let label = clock_label(option);
+                                if dropdown::option(ui, *format == option, label, Some(&example)) {
+                                    *format = option;
+                                }
+                            }
+                        });
+                    },
+                );
             });
             field(ui, "Shows", |ui| {
                 ui.label(RichText::new(clock(*format, now)).color(MUTED));

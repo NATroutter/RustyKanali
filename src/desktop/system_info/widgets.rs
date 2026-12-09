@@ -36,7 +36,10 @@ pub fn compact(ui: &mut Ui) {
         .text_styles
         .insert(egui::TextStyle::Button, FontId::proportional(13.0));
     let visuals = &mut style.visuals;
-    visuals.selection.bg_fill = ACCENT;
+    // Selected text keeps a light color over a dimmed accent, so it stays
+    // readable while the whole value is selected.
+    visuals.selection.bg_fill = ACCENT.gamma_multiply(0.55);
+    visuals.selection.stroke.color = Color32::WHITE;
     for widget in [
         &mut visuals.widgets.inactive,
         &mut visuals.widgets.hovered,
