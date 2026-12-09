@@ -6,7 +6,7 @@ use super::dropdown::{Look, dropdown, heading, list, option, search};
 use crate::desktop::app::view::MUTED;
 use crate::overlay::model::UnitMode;
 use crate::overlay::text::format_value;
-use crate::sensors::{Reading, Sensor, common};
+use crate::sensors::{Kind, Reading, Sensor, common};
 
 /// The open list is wider than the field, so names and values fit.
 const LIST_WIDTH: f32 = 340.0;
@@ -51,8 +51,62 @@ pub fn metric_label(metric: &str, sensors: &[Sensor]) -> String {
         .find(|sensor| sensor.id == metric)
         .map_or_else(
             || metric.to_owned(),
-            |sensor| format!("{} · {}", sensor.hardware_name, sensor.name),
+            |sensor| {
+                format!(
+                    "{} · {}",
+                    sensor.hardware_name,
+                    sensor_name(sensor, sensors)
+                )
+            },
         )
+}
+
+/// The sensor's name. When its hardware has another sensor of the same
+/// name, such as a fan's speed and its control, the type is added.
+pub fn sensor_name(sensor: &Sensor, sensors: &[Sensor]) -> String {
+    let duplicate = sensors.iter().any(|other| {
+        other.id != sensor.id
+            && other.name == sensor.name
+            && other.hardware_name == sensor.hardware_name
+    });
+    if duplicate {
+        format!("{} · {}", sensor.name, type_label(sensor))
+    } else {
+        sensor.name.clone()
+    }
+}
+
+/// A short type name. Sensors without a known kind take it from their id,
+/// which LibreHardwareMonitor builds as `/hardware/.../type/index`.
+fn type_label(sensor: &Sensor) -> String {
+    let known = match sensor.kind {
+        Kind::Temperature => "temperature",
+        Kind::Load => "load",
+        Kind::Clock => "clock",
+        Kind::Power => "power",
+        Kind::Fan => "fan",
+        Kind::Data => "data",
+        Kind::Throughput => "throughput",
+        Kind::Voltage => "voltage",
+        Kind::Other => {
+            let mut parts = sensor.id.rsplit('/');
+            let index = parts.next().unwrap_or_default();
+            return match parts.next() {
+                Some(kind)
+                    if index.chars().all(|c| c.is_ascii_digit())
+                        && !kind.is_empty()
+                        && !kind.chars().all(|c| c.is_ascii_digit()) =>
+                {
+                    kind.to_owned()
+                }
+                _ => match sensor.unit.suffix() {
+                    "" => "other".to_owned(),
+                    unit => unit.to_owned(),
+                },
+            };
+        }
+    };
+    known.to_owned()
 }
 
 fn value_text(sensor: &Sensor) -> Option<String> {
@@ -107,16 +161,17 @@ pub fn show(ui: &mut Ui, metric: &mut String, filter: &mut String, sensors: &[Se
                 for (hardware, group) in picker_groups(sensors) {
                     let shown: Vec<_> = group
                         .into_iter()
-                        .filter(|sensor| matches(&sensor.name) || matches(&hardware))
+                        .map(|sensor| (sensor, sensor_name(sensor, sensors)))
+                        .filter(|(_, name)| matches(name) || matches(&hardware))
                         .collect();
                     if shown.is_empty() {
                         continue;
                     }
                     heading(ui, &hardware);
-                    for sensor in shown {
+                    for (sensor, name) in shown {
                         found = true;
                         let value = value_text(sensor);
-                        if option(ui, *metric == sensor.id, &sensor.name, value.as_deref()) {
+                        if option(ui, *metric == sensor.id, &name, value.as_deref()) {
                             metric.clone_from(&sensor.id);
                             changed = true;
                         }
@@ -138,7 +193,7 @@ pub fn show(ui: &mut Ui, metric: &mut String, filter: &mut String, sensors: &[Se
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sensors::{Hardware, Kind, Unit};
+    use crate::sensors::{Hardware, Unit};
 
     fn sensor(id: &str, name: &str, hardware: &str) -> Sensor {
         Sensor {
@@ -176,6 +231,26 @@ mod tests {
                 ("RTX 4080", vec!["/gpu/1/temperature/0"]),
                 ("Ryzen 9", vec!["/cpu/0/temperature/0", "/cpu/0/load/0"]),
             ]
+        );
+    }
+
+    #[test]
+    fn duplicate_names_in_one_hardware_get_their_type() {
+        let mut fan = sensor("/lpc/it8696e/0/fan/0", "Fan #1", "ITE IT8696E");
+        fan.kind = Kind::Fan;
+        let mut control = sensor("/lpc/it8696e/0/control/0", "Fan #1", "ITE IT8696E");
+        control.kind = Kind::Other;
+        let other_chip = sensor("/lpc/nct/0/temperature/0", "Fan #1", "Nuvoton");
+        let single = sensor("/lpc/it8696e/0/temperature/0", "CPU", "ITE IT8696E");
+        let sensors = [fan, control, other_chip, single];
+        let names: Vec<_> = sensors
+            .iter()
+            .map(|sensor| sensor_name(sensor, &sensors))
+            .collect();
+        assert_eq!(names, ["Fan #1 · fan", "Fan #1 · control", "Fan #1", "CPU"]);
+        assert_eq!(
+            metric_label("/lpc/it8696e/0/control/0", &sensors),
+            "ITE IT8696E · Fan #1 · control"
         );
     }
 

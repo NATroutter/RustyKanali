@@ -39,7 +39,9 @@ pub fn compact(ui: &mut Ui) {
     // Selected text keeps a light color over a dimmed accent, so it stays
     // readable while the whole value is selected.
     visuals.selection.bg_fill = ACCENT.gamma_multiply(0.55);
-    visuals.selection.stroke.color = Color32::WHITE;
+    // A field being edited also draws its border with this stroke. No
+    // width keeps it without a ring, the color still paints selected text.
+    visuals.selection.stroke = Stroke::new(0.0_f32, Color32::WHITE);
     for widget in [
         &mut visuals.widgets.inactive,
         &mut visuals.widgets.hovered,
@@ -51,6 +53,61 @@ pub fn compact(ui: &mut Ui) {
     visuals.widgets.inactive.bg_fill = INSET;
     visuals.widgets.inactive.weak_bg_fill = INSET;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.6));
+}
+
+/// A checkbox: a rounded box, filled with the accent and a check mark when
+/// on, and a label. The box and the label both toggle it.
+pub fn check(ui: &mut Ui, on: &mut bool, label: &str, size: f32) -> Response {
+    const BOX: f32 = 16.0;
+    const GAP: f32 = 8.0;
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(size), TEXT);
+    let width = BOX + GAP + galley.size().x;
+    let (rect, mut response) = ui.allocate_exact_size(vec2(width, CONTROL_HEIGHT), Sense::click());
+    response = response.on_hover_cursor(CursorIcon::PointingHand);
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    let checked = *on;
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, checked, label)
+    });
+    let painter = ui.painter();
+    let mark = Rect::from_min_size(
+        pos2(rect.left(), rect.center().y - BOX / 2.0),
+        vec2(BOX, BOX),
+    );
+    if checked {
+        painter.rect_filled(mark, 4, ACCENT);
+        let point = |x: f32, y: f32| mark.min + vec2(x, y) * BOX;
+        painter.add(Shape::line(
+            vec![point(0.25, 0.52), point(0.43, 0.7), point(0.76, 0.32)],
+            Stroke::new(1.8_f32, Color32::WHITE),
+        ));
+    } else {
+        let border = if response.hovered() {
+            ACCENT
+        } else {
+            MUTED.gamma_multiply(0.8)
+        };
+        painter.rect(
+            mark,
+            4,
+            INSET,
+            Stroke::new(1.5_f32, border),
+            StrokeKind::Inside,
+        );
+    }
+    let text = pos2(mark.right() + GAP, rect.center().y - galley.size().y / 2.0);
+    let color = if response.hovered() || checked {
+        TEXT
+    } else {
+        TEXT.gamma_multiply(0.85)
+    };
+    painter.galley(text, galley, color);
+    response
 }
 
 /// A rounded box with the editor's surface color.

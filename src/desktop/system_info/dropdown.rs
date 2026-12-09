@@ -5,9 +5,9 @@
 use std::hash::Hash;
 
 use eframe::egui::{
-    self, Align2, Color32, CursorIcon, FontId, Popup, PopupCloseBehavior, Rect, Response, RichText,
-    ScrollArea, Sense, Shape, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, WidgetText, pos2,
-    vec2,
+    self, Align2, Color32, CursorIcon, FontId, Id, Popup, PopupCloseBehavior, Rect, RectAlign,
+    Response, RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui,
+    WidgetText, pos2, vec2,
 };
 
 use super::widgets::{CONTROL_HEIGHT, NO_DRAG};
@@ -19,6 +19,11 @@ const ROW_HEIGHT: f32 = 28.0;
 const LIST_HEIGHT: f32 = 320.0;
 /// A list is never narrower than this, so short buttons get a usable list.
 pub const MIN_LIST_WIDTH: f32 = 140.0;
+/// Space around an open list: the gap to the button, the frame margin and
+/// border, and a little room from the window edge.
+const CHROME: f32 = 4.0 + 12.0 + 2.0 + 8.0;
+/// Where the open list's room is kept. Only one list is open at a time.
+const ROOM_ID: &str = "system-info-dropdown-room";
 
 /// How the button looks.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,8 +54,26 @@ pub fn dropdown<R>(
         .on_hover_cursor(CursorIcon::PointingHand);
     let open = Popup::is_id_open(ui.ctx(), Popup::default_response_id(&response));
     paint_button(ui, &response, current.into(), open, look);
+    // Open toward the side with room for a full list, else the side with
+    // more room. The list fits its height to that room, so a field near
+    // the bottom of the window still gets a usable list.
+    let screen = ui.ctx().content_rect();
+    let below = screen.bottom() - rect.bottom() - CHROME;
+    let above = rect.top() - screen.top() - CHROME;
+    let down = below >= LIST_HEIGHT || below >= above;
+    let room = if down { below } else { above };
+    let sides: &[RectAlign] = if down {
+        &[RectAlign::BOTTOM_START, RectAlign::BOTTOM_END]
+    } else {
+        &[RectAlign::TOP_START, RectAlign::TOP_END]
+    };
+    if open || response.clicked() {
+        ui.data_mut(|data| data.insert_temp(Id::new(ROOM_ID), room));
+    }
     Popup::from_toggle_button_response(&response)
         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+        .align(sides[0])
+        .align_alternatives(sides)
         .width(width.max(list_width))
         .gap(4.0)
         .frame(
@@ -67,6 +90,9 @@ pub fn dropdown<R>(
                 }),
         )
         .show(|ui| {
+            // The popup only takes its width when it first opens. Fix the
+            // content width, so the list follows the field after a resize.
+            ui.set_width(width.max(list_width) - 12.0);
             ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
             content(ui)
         })
@@ -129,10 +155,17 @@ fn paint_chevron(painter: &egui::Painter, rect: Rect, open: bool, color: Color32
     ));
 }
 
-/// The scrolling part of an open list.
+/// The scrolling part of an open list. It takes the room left on the side
+/// the list opened toward, up to [`LIST_HEIGHT`].
 pub fn list<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
+    let room = ui
+        .data(|data| data.get_temp::<f32>(Id::new(ROOM_ID)))
+        .unwrap_or(LIST_HEIGHT);
+    let used = ui.cursor().top() - ui.min_rect().top();
+    let height = (room - used).clamp(ROW_HEIGHT * 3.0, LIST_HEIGHT);
     ScrollArea::vertical()
-        .max_height(LIST_HEIGHT)
+        .max_height(height)
+        .min_scrolled_height(height)
         .auto_shrink([false, true])
         .scroll_source(NO_DRAG)
         .show(ui, |ui| {

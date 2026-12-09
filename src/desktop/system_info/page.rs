@@ -15,8 +15,8 @@ use super::history::History;
 use super::library::{LayerRow, LibraryItem, layer_rows};
 use super::panel;
 use super::widgets::{
-    CONTROL_HEIGHT, Icon, NO_DRAG, caps, card, compact, dot_label, icon_button, paint_icon, pill,
-    tag,
+    CONTROL_HEIGHT, Icon, NO_DRAG, caps, card, check, compact, dot_label, icon_button, paint_icon,
+    pill, tag,
 };
 use crate::desktop::app::view::{
     ACCENT, AMBER, BORDER, GREEN, HOVER, INSET, MUTED, SELECTED, SURFACE, TEXT, editor_modal,
@@ -611,9 +611,10 @@ fn canvas_bar(ui: &mut Ui, editor: &mut Editor, display_name: &str, display: (u3
                 let grid = &mut editor.grid;
                 dropdown::select(ui, "system-info-grid", grid, &options, 66.0, Look::Inline);
                 ui.add_space(6.0);
-                ui.checkbox(&mut editor.snap, RichText::new("Snap").size(12.0))
+                check(ui, &mut editor.snap, "Snap", 12.0)
                     .on_hover_text("Hold Alt while dragging to place freely");
-                ui.checkbox(&mut editor.show_grid, RichText::new("Show grid").size(12.0));
+                ui.add_space(4.0);
+                check(ui, &mut editor.show_grid, "Show grid", 12.0);
                 // The display and the pointer position only show when they fit.
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 14.0;

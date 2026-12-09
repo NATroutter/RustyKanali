@@ -12,8 +12,8 @@ use super::geometry::ElementRef;
 use super::library::{clock_label, shape_label};
 use super::sensor_picker;
 use super::widgets::{
-    CONTROL_HEIGHT, Icon, LABEL_WIDTH, caps, field, hint, icon_button, kind_icon, number, section,
-    segmented, slider, swatch, tag,
+    CONTROL_HEIGHT, Icon, LABEL_WIDTH, caps, check, field, hint, icon_button, kind_icon, number,
+    section, segmented, slider, swatch, tag,
 };
 use crate::desktop::app::view::{ACCENT, AMBER, BORDER, GREEN, INSET, MUTED, TEXT};
 use crate::overlay::model::{
@@ -379,7 +379,9 @@ fn text_sections(
             });
             section(ui, "Title");
             let mut shown = title.is_some();
-            field(ui, "Show", |ui| ui.checkbox(&mut shown, "Above the value"));
+            field(ui, "Show", |ui| {
+                check(ui, &mut shown, "Above the value", 13.0)
+            });
             if shown != title.is_some() {
                 *title = shown.then(|| Title {
                     text: sensor_picker::metric_label(metric, context.sensors),
