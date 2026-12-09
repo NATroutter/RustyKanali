@@ -8,3 +8,4 @@ pub mod link;
 pub mod model;
 pub mod shapes;
 pub mod text;
+pub mod web_template;

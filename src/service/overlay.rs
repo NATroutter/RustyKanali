@@ -15,6 +15,7 @@ use chrono::{Local, NaiveDateTime};
 use super::ipc::OverlayConfig;
 use crate::device::Session;
 use crate::error::{Context, Result};
+use crate::overlay::model::{TextKind, WebSource};
 use crate::overlay::text::{self, Values};
 use crate::overlay::{firmware, link};
 use crate::sensors::{Reader, Reading};
@@ -93,11 +94,183 @@ impl Sampler {
     }
 }
 
+/// Requests one web source and returns its JSON body.
+type FetchSource = fn(&WebSource) -> std::result::Result<serde_json::Value, String>;
+
+fn fetch_body(source: &WebSource) -> std::result::Result<serde_json::Value, String> {
+    crate::web::fetch(source).map(|fetched| fetched.body)
+}
+
+/// Failures in a row after which a source's value is dropped, so its
+/// elements show their fallback.
+const FAILURES_TO_CLEAR: u8 = 3;
+/// How long the thread waits when no source is scheduled.
+const IDLE_WAIT: Duration = Duration::from_secs(3600);
+
+struct Scheduled {
+    source: WebSource,
+    next: Instant,
+    failures: u8,
+}
+
+struct WebState {
+    sources: Vec<Scheduled>,
+    values: text::WebValues,
+}
+
+/// Requests web sources on its own thread, each once per its refresh time.
+/// Dropping it ends the thread after its current request.
+struct WebFetcher {
+    /// The thread has its own copy. Tests run passes with this one.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fetch: FetchSource,
+    shared: Arc<Mutex<WebState>>,
+    wake: SyncSender<()>,
+    /// Ends with the thread. Kept so `new` alone works in tests.
+    woken: Option<mpsc::Receiver<()>>,
+}
+
+impl WebFetcher {
+    /// A fetcher without its thread.
+    fn new(fetch: FetchSource, sources: Vec<WebSource>) -> Self {
+        let now = Instant::now();
+        let (wake, woken) = mpsc::sync_channel(1);
+        Self {
+            fetch,
+            shared: Arc::new(Mutex::new(WebState {
+                sources: sources
+                    .into_iter()
+                    .map(|source| Scheduled {
+                        source,
+                        next: now,
+                        failures: 0,
+                    })
+                    .collect(),
+                values: text::WebValues::new(),
+            })),
+            wake,
+            woken: Some(woken),
+        }
+    }
+
+    fn start(fetch: FetchSource, sources: Vec<WebSource>) -> Self {
+        let mut fetcher = Self::new(fetch, sources);
+        let Some(woken) = fetcher.woken.take() else {
+            return fetcher;
+        };
+        let state = Arc::clone(&fetcher.shared);
+        let started = std::thread::Builder::new()
+            .name("web sources".into())
+            .spawn(move || {
+                loop {
+                    pass(&state, fetch, Instant::now());
+                    let wait = lock(&state)
+                        .sources
+                        .iter()
+                        .map(|scheduled| scheduled.next)
+                        .min()
+                        .map_or(IDLE_WAIT, |next| {
+                            next.saturating_duration_since(Instant::now())
+                        });
+                    if let Err(RecvTimeoutError::Disconnected) = woken.recv_timeout(wait) {
+                        return;
+                    }
+                }
+            });
+        if let Err(error) = started {
+            log::warn!("Could not start requesting web sources. {error}");
+        }
+        fetcher
+    }
+
+    /// Replaces the sources. New and changed ones are requested at once.
+    /// Removed and changed ones lose their values, so their elements show
+    /// the fallback until a request of the new definition works.
+    fn update(&self, sources: Vec<WebSource>) {
+        let now = Instant::now();
+        {
+            let mut state = lock(&self.shared);
+            let mut old = std::mem::take(&mut state.sources);
+            let mut kept = Vec::new();
+            state.sources = sources
+                .into_iter()
+                .map(
+                    |source| match old.iter().position(|scheduled| scheduled.source == source) {
+                        Some(index) => {
+                            kept.push(source.name.clone());
+                            old.swap_remove(index)
+                        }
+                        None => Scheduled {
+                            source,
+                            next: now,
+                            failures: 0,
+                        },
+                    },
+                )
+                .collect();
+            state.values.retain(|name, _| kept.contains(name));
+        }
+        let _ = self.wake.try_send(());
+    }
+
+    fn latest(&self) -> text::WebValues {
+        lock(&self.shared).values.clone()
+    }
+
+    /// Runs one pass on the calling thread with every source due.
+    #[cfg(test)]
+    fn round(&self) {
+        let longest = u64::from(crate::overlay::model::MAX_REFRESH);
+        let later = Instant::now() + Duration::from_secs(longest + 1);
+        pass(&self.shared, self.fetch, later);
+    }
+}
+
+/// Requests every source due at `now`. The lock is not held while a request
+/// runs, so `latest` never waits for the network.
+fn pass(state: &Mutex<WebState>, fetch: FetchSource, now: Instant) {
+    let due: Vec<WebSource> = lock(state)
+        .sources
+        .iter()
+        .filter(|scheduled| scheduled.next <= now)
+        .map(|scheduled| scheduled.source.clone())
+        .collect();
+    for source in due {
+        let result = fetch(&source);
+        let mut state = lock(state);
+        let state = &mut *state;
+        // The source may have changed or gone while the request ran.
+        let Some(scheduled) = state
+            .sources
+            .iter_mut()
+            .find(|scheduled| scheduled.source == source)
+        else {
+            continue;
+        };
+        scheduled.next = Instant::now() + Duration::from_secs(u64::from(source.refresh_seconds));
+        match result {
+            Ok(body) => {
+                scheduled.failures = 0;
+                state.values.insert(source.name.clone(), body);
+            }
+            Err(error) => {
+                log::warn!("Web source \"{}\" failed. {error}", source.name);
+                scheduled.failures = scheduled.failures.saturating_add(1);
+                if scheduled.failures >= FAILURES_TO_CLEAR {
+                    state.values.remove(&source.name);
+                }
+            }
+        }
+    }
+}
+
 /// The overlay state of the playback host.
 pub struct Overlay {
     config: Option<OverlayConfig>,
     make: MakeReader,
     sampler: Option<Sampler>,
+    fetch: FetchSource,
+    web: Option<WebFetcher>,
     /// Whether the display shows the layout.
     shown: bool,
     /// When the next text update is due.
@@ -108,7 +281,7 @@ impl Overlay {
     /// The service restores its saved overlay. The desktop's worker starts
     /// empty and gets the overlay from the desktop.
     pub fn load(host_is_service: bool) -> Self {
-        let mut overlay = Self::with_reader(Reader::new);
+        let mut overlay = Self::with_reader(Reader::new, fetch_body);
         if host_is_service {
             match settings::overlay() {
                 Ok(config) => overlay.config = config,
@@ -118,11 +291,13 @@ impl Overlay {
         overlay
     }
 
-    fn with_reader(make: MakeReader) -> Self {
+    fn with_reader(make: MakeReader, fetch: FetchSource) -> Self {
         Self {
             config: None,
             make,
             sampler: None,
+            fetch,
+            web: None,
             shown: false,
             next: None,
         }
@@ -171,7 +346,32 @@ impl Overlay {
         } else if let Some(sampler) = &self.sampler {
             sampler.update(self.metrics(), self.interval());
         }
+        let sources = self.web_sources();
+        if sources.is_empty() {
+            self.web = None;
+        } else if let Some(web) = &self.web {
+            web.update(sources);
+        }
         Ok(())
+    }
+
+    /// The web sources that the overlay's Web data elements read. Empty when
+    /// the overlay is off.
+    fn web_sources(&self) -> Vec<WebSource> {
+        let Some(config) = self.config.as_ref().filter(|_| self.active()) else {
+            return Vec::new();
+        };
+        config
+            .web_sources
+            .iter()
+            .filter(|source| {
+                config.layout.texts.iter().any(|text| {
+                    matches!(&text.kind, TextKind::Web { source: name, .. }
+                        if name.trim().eq_ignore_ascii_case(source.name.trim()))
+                })
+            })
+            .cloned()
+            .collect()
     }
 
     fn metrics(&self) -> Vec<String> {
@@ -209,6 +409,7 @@ impl Overlay {
     /// Forgets the display after the host released it.
     pub fn forget_display(&mut self) {
         self.sampler = None;
+        self.web = None;
         self.shown = false;
         self.next = None;
     }
@@ -236,8 +437,18 @@ impl Overlay {
     }
 
     /// The layout body and the text update body. Starts the sensor thread
-    /// the first time a sensor element needs it.
+    /// the first time a sensor element needs it, and the web thread the
+    /// first time a Web data element does.
     fn bodies(&mut self, now: NaiveDateTime) -> (Vec<u8>, Vec<u8>) {
+        let sources = self.web_sources();
+        let web = if sources.is_empty() {
+            text::WebValues::new()
+        } else {
+            let fetch = self.fetch;
+            self.web
+                .get_or_insert_with(|| WebFetcher::start(fetch, sources))
+                .latest()
+        };
         let Some(config) = &self.config else {
             return (Vec::new(), Vec::new());
         };
@@ -251,7 +462,7 @@ impl Overlay {
         } else {
             HashMap::new()
         };
-        let texts = text::label_texts(&config.layout, Values::Live(&values), now);
+        let texts = text::label_texts(&config.layout, Values::Live(&values), &web, now);
         (
             firmware::layout_body(&config.layout, &texts),
             firmware::batch_body(&texts),
@@ -261,6 +472,8 @@ impl Overlay {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use chrono::NaiveDate;
 
     use super::*;
@@ -277,7 +490,109 @@ mod tests {
     }
 
     fn overlay() -> Overlay {
-        Overlay::with_reader(|_| Reader::with_backend(Box::new(Empty)))
+        Overlay::with_reader(
+            |_| Reader::with_backend(Box::new(Empty)),
+            |_| Err("offline".into()),
+        )
+    }
+
+    fn web_source(name: &str) -> WebSource {
+        WebSource {
+            name: name.into(),
+            url: "http://127.0.0.1/data".into(),
+            ..WebSource::default()
+        }
+    }
+
+    fn web_text(id: u32, source: &str) -> TextElement {
+        text(
+            id,
+            TextKind::Web {
+                source: source.into(),
+                template: "{t}".into(),
+                decimals: None,
+                fallback: "–".into(),
+            },
+        )
+    }
+
+    #[test]
+    fn web_values_keep_the_last_good_body() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn once(_: &WebSource) -> std::result::Result<serde_json::Value, String> {
+            match CALLS.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(serde_json::json!({"t": 1})),
+                _ => Err("down".into()),
+            }
+        }
+        let fetcher = WebFetcher::new(once, vec![web_source("s")]);
+        fetcher.round();
+        assert_eq!(fetcher.latest()["s"]["t"], 1);
+        fetcher.round();
+        assert_eq!(fetcher.latest()["s"]["t"], 1);
+    }
+
+    #[test]
+    fn third_failure_in_a_row_clears_the_value() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn once(_: &WebSource) -> std::result::Result<serde_json::Value, String> {
+            match CALLS.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(serde_json::json!({"t": 1})),
+                _ => Err("down".into()),
+            }
+        }
+        let fetcher = WebFetcher::new(once, vec![web_source("s")]);
+        fetcher.round();
+        fetcher.round();
+        fetcher.round();
+        assert!(fetcher.latest().contains_key("s"), "two failures keep it");
+        fetcher.round();
+        assert!(!fetcher.latest().contains_key("s"));
+    }
+
+    #[test]
+    fn a_changed_source_drops_its_old_value() {
+        fn answer(_: &WebSource) -> std::result::Result<serde_json::Value, String> {
+            Ok(serde_json::json!({"t": 1}))
+        }
+        let fetcher = WebFetcher::new(answer, vec![web_source("s"), web_source("same")]);
+        fetcher.round();
+        let broken = WebSource {
+            url: "http://127.0.0.1/broken".into(),
+            ..web_source("s")
+        };
+        fetcher.update(vec![broken, web_source("same")]);
+        let values = fetcher.latest();
+        assert!(!values.contains_key("s"), "the old body is gone");
+        assert!(values.contains_key("same"), "an unchanged source keeps it");
+    }
+
+    #[test]
+    fn unused_sources_are_not_requested() {
+        static NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        fn record(source: &WebSource) -> std::result::Result<serde_json::Value, String> {
+            lock(&NAMES).push(source.name.clone());
+            Ok(serde_json::json!({"t": 1}))
+        }
+        let mut overlay = Overlay::with_reader(|_| Reader::with_backend(Box::new(Empty)), record);
+        let mut both = config(vec![web_text(1, "a")]);
+        both.web_sources = vec![web_source("a"), web_source("b")];
+        overlay.set(both, false).unwrap();
+        overlay.bodies(noon());
+        overlay.web.as_ref().unwrap().round();
+        let names = lock(&NAMES).clone();
+        assert!(!names.is_empty());
+        assert!(names.iter().all(|name| name == "a"), "{names:?}");
+    }
+
+    #[test]
+    fn overlay_without_web_text_has_no_fetcher() {
+        let mut overlay = overlay();
+        let mut unused = config(vec![clock(1)]);
+        unused.web_sources = vec![web_source("a")];
+        overlay.set(unused, false).unwrap();
+        overlay.bodies(noon());
+        assert!(overlay.web.is_none());
     }
 
     fn clock(id: u32) -> TextElement {
@@ -298,6 +613,7 @@ mod tests {
                 texts,
                 shapes: Vec::new(),
             },
+            web_sources: Vec::new(),
         }
     }
 

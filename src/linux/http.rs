@@ -5,10 +5,7 @@
 //! Debian, Fedora and every architecture.
 
 use std::io::{self, Read};
-use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-
-use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 const USER_AGENT: &str = concat!("RustyKanali/", env!("CARGO_PKG_VERSION"));
 
@@ -25,7 +22,7 @@ pub struct Response {
 /// including every read of the body.
 pub fn get(host: &str, path: &str, accept: &str, timeout: Duration) -> io::Result<Response> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .tls_config(tls())
+        .tls_config(crate::web::tls_config(false))
         .user_agent(USER_AGENT)
         .http_status_as_error(false)
         .timeout_connect(Some(timeout))
@@ -48,22 +45,6 @@ pub fn get(host: &str, path: &str, accept: &str, timeout: Duration) -> io::Resul
         status,
         length,
     })
-}
-
-/// The TLS settings for every request. The provider is built once.
-fn tls() -> TlsConfig {
-    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
-    // ring lacks post-quantum key exchange, which update checks do not need.
-    // It builds on every target without CMake or extra C libraries.
-    #[allow(deprecated)]
-    let provider = PROVIDER
-        .get_or_init(|| Arc::new(rustls::crypto::ring::default_provider()))
-        .clone();
-    TlsConfig::builder()
-        .provider(TlsProvider::Rustls)
-        .root_certs(RootCerts::WebPki)
-        .unversioned_rustls_crypto_provider(provider)
-        .build()
 }
 
 impl Response {

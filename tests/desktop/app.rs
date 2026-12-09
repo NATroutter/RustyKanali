@@ -119,7 +119,7 @@ fn settings_page_renders_with_the_embedded_logo_and_native_widgets() {
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                vec2(870.0, 760.0),
+                vec2(870.0, 1000.0),
             )),
             ..Default::default()
         },
@@ -154,7 +154,12 @@ fn settings_page_renders_with_the_embedded_logo_and_native_widgets() {
     assert!(
         text_pos("Automatic update checks").y < text_pos("Keep running in the tray when closed").y
     );
-    assert!(text_pos("Keep running in the tray when closed").y < text_pos(service).y);
+    assert!(text_pos("Keep running in the tray when closed").y < text_pos("Backup and restore").y);
+    assert!(text_pos("Backup and restore").y < text_pos("Back up everything").y);
+    assert!(text_pos("Back up everything").y < text_pos("Restore from backup").y);
+    assert!(text_pos("Create backup…").x > text_pos("Back up everything").x);
+    assert!(text_pos("Restore…").x > text_pos("Restore from backup").x);
+    assert!(text_pos("Restore from backup").y < text_pos(service).y);
     assert!(text_pos(service).y < text_pos(install).y);
     assert!(text_pos(install).y < text_pos("FFmpeg").y);
     assert!(text_pos(install).x > text_pos("Installation").x);
@@ -1038,9 +1043,9 @@ fn vertical_scrollbar_stays_at_the_edge_of_the_content_pane() {
     };
     for width in [700.0, 1500.0] {
         // Egui uses the previous frame's overflow state while laying out the scroll area.
-        let _ = render(width, 1320.0);
-        let tall = render(width, 1320.0);
-        assert!(scroll_track(&tall, 1320.0).is_none());
+        let _ = render(width, 1600.0);
+        let tall = render(width, 1600.0);
+        assert!(scroll_track(&tall, 1600.0).is_none());
         let _ = render(width, 510.0);
         let short = render(width, 510.0);
         let track = scroll_track(&short, 510.0).expect("short window should show a scroll track");

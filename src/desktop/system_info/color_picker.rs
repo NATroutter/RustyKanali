@@ -28,9 +28,14 @@ pub fn color32(rgb: Rgb) -> Color32 {
 
 /// A button with the color and its hex code. A click opens the picker.
 /// The response reports a change while the color is being picked.
-/// `wide` adds the hex code. A row that also holds a slider leaves it out.
+/// `wide` adds the hex code and fills the rest of the row. A row that also
+/// holds a slider leaves it out.
 pub fn button(ui: &mut Ui, rgb: &mut Rgb, wide: bool) -> Response {
-    let width = if wide { 104.0 } else { CONTROL_HEIGHT + 8.0 };
+    let width = if wide {
+        ui.available_width().max(104.0)
+    } else {
+        CONTROL_HEIGHT + 8.0
+    };
     let (rect, response) = ui.allocate_exact_size(vec2(width, CONTROL_HEIGHT), Sense::click());
     let code = hex(*rgb);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ColorButton, true, &code));

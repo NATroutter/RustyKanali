@@ -50,7 +50,9 @@ pub fn slots(text: &TextElement) -> Vec<(Slot, u64, u64)> {
             }
             slots
         }
-        TextKind::Static { .. } | TextKind::Clock { .. } => vec![(Slot::Value, 0, 0)],
+        TextKind::Static { .. } | TextKind::Clock { .. } | TextKind::Web { .. } => {
+            vec![(Slot::Value, 0, 0)]
+        }
     }
 }
 

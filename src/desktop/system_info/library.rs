@@ -10,13 +10,14 @@ pub enum LibraryItem {
     Sensor,
     Text,
     Clock,
+    Web,
     Rectangle,
     Ellipse,
     Line,
 }
 
 impl LibraryItem {
-    pub const TEXTS: [Self; 3] = [Self::Sensor, Self::Text, Self::Clock];
+    pub const TEXTS: [Self; 4] = [Self::Sensor, Self::Text, Self::Clock, Self::Web];
     pub const SHAPES: [Self; 3] = [Self::Rectangle, Self::Ellipse, Self::Line];
 
     pub fn label(self) -> &'static str {
@@ -24,6 +25,7 @@ impl LibraryItem {
             Self::Sensor => "Sensor",
             Self::Text => "Text",
             Self::Clock => "Clock / date",
+            Self::Web => "Web data",
             Self::Rectangle => "Rectangle",
             Self::Ellipse => "Ellipse",
             Self::Line => "Line",
@@ -42,6 +44,10 @@ impl LibraryItem {
             Self::Sensor => editor.add_text(layout, Editor::sensor_kind(), at, display),
             Self::Text => editor.add_text(layout, Editor::static_kind(), at, display),
             Self::Clock => editor.add_text(layout, Editor::clock_kind(), at, display),
+            Self::Web => {
+                let kind = Editor::web_kind(editor.web_source.clone());
+                editor.add_text(layout, kind, at, display)
+            }
             Self::Rectangle => editor.add_shape(layout, Editor::rectangle_kind(), at, display),
             Self::Ellipse => editor.add_shape(layout, Editor::ellipse_kind(), at, display),
             Self::Line => editor.add_shape(layout, Editor::line_kind(), at, display),
@@ -85,6 +91,8 @@ pub fn text_label(kind: &TextKind) -> String {
         TextKind::Static { text } if text.trim().is_empty() => "Empty text".into(),
         TextKind::Static { text } => format!("“{text}”"),
         TextKind::Clock { format } => format!("Clock · {}", clock_label(*format)),
+        TextKind::Web { source, .. } if source.trim().is_empty() => "Web data".into(),
+        TextKind::Web { source, .. } => format!("Web · {source}"),
     }
 }
 
@@ -127,7 +135,8 @@ mod tests {
             [
                 Editor::sensor_kind(),
                 Editor::static_kind(),
-                Editor::clock_kind()
+                Editor::clock_kind(),
+                Editor::web_kind(String::new()),
             ]
         );
         let shapes: Vec<_> = layout.shapes.iter().map(|shape| shape.kind).collect();
@@ -139,6 +148,26 @@ mod tests {
                 Editor::line_kind()
             ]
         );
+    }
+
+    #[test]
+    fn web_tile_adds_a_web_element() {
+        let mut editor = Editor::default();
+        let mut layout = Layout::default();
+        editor.web_source = "Weather".into();
+        LibraryItem::Web
+            .add(&mut editor, &mut layout, None, DISPLAY)
+            .unwrap();
+        assert_eq!(
+            layout.texts[0].kind,
+            TextKind::Web {
+                source: "Weather".into(),
+                template: String::new(),
+                decimals: None,
+                fallback: "–".into(),
+            }
+        );
+        assert_eq!(text_label(&layout.texts[0].kind), "Web · Weather");
     }
 
     #[test]

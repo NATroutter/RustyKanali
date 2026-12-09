@@ -6,6 +6,7 @@ use chrono::NaiveDateTime;
 
 use super::firmware::{LabelText, Slot, group_id, label_id, slots};
 use super::model::{ClockFormat, Layout, TextKind, UnitMode};
+use super::web_template;
 use crate::sensors::{Reading, Unit, common};
 
 /// What a sensor label shows when its sensor gives no value.
@@ -21,8 +22,27 @@ pub enum Values<'a> {
     Placeholder,
 }
 
+/// The last good response of each web source, by source name.
+pub type WebValues = HashMap<String, serde_json::Value>;
+
+/// The response of the source named `name`. Names match without regard to
+/// case or surrounding spaces, as web source names are unique that way.
+pub fn web_body<'a>(web: &'a WebValues, name: &str) -> Option<&'a serde_json::Value> {
+    let name = name.trim();
+    web.get(name).or_else(|| {
+        web.iter()
+            .find(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+            .map(|(_, body)| body)
+    })
+}
+
 /// The text of every label of `layout`, in element order.
-pub fn label_texts(layout: &Layout, values: Values<'_>, now: NaiveDateTime) -> Vec<LabelText> {
+pub fn label_texts(
+    layout: &Layout,
+    values: Values<'_>,
+    web: &WebValues,
+    now: NaiveDateTime,
+) -> Vec<LabelText> {
     let mut texts = Vec::new();
     for (index, element) in layout.texts.iter().enumerate() {
         let group = group_id(index);
@@ -44,6 +64,20 @@ pub fn label_texts(layout: &Layout, values: Values<'_>, now: NaiveDateTime) -> V
             },
             TextKind::Static { text } => (text.clone(), String::new()),
             TextKind::Clock { format } => (clock(*format, now), String::new()),
+            TextKind::Web {
+                source,
+                template,
+                decimals,
+                fallback,
+            } => {
+                // Before the first good response the whole label is the
+                // fallback, not the template around it.
+                let shown = web_body(web, source).map_or_else(
+                    || fallback.clone(),
+                    |body| web_template::render(template, Some(body), *decimals, fallback),
+                );
+                (shown, String::new())
+            }
         };
         for (slot, _, _) in slots(element) {
             let text = match (slot, &element.kind) {
@@ -161,10 +195,32 @@ mod tests {
     }
 
     fn texts(layout: &Layout, values: Values<'_>) -> Vec<(u32, String)> {
-        label_texts(layout, values, now())
+        label_texts(layout, values, &WebValues::new(), now())
             .into_iter()
             .map(|LabelText { label, text, .. }| (label, text))
             .collect()
+    }
+
+    #[test]
+    fn web_text_renders_from_its_source() {
+        let layout = Layout {
+            texts: vec![element(TextKind::Web {
+                source: "weather".into(),
+                template: "{t} C".into(),
+                decimals: Some(0),
+                fallback: "–".into(),
+            })],
+            shapes: Vec::new(),
+        };
+        let web = WebValues::from([("weather".to_owned(), serde_json::json!({"t": 21.4}))]);
+        let shown = |web: &WebValues| {
+            label_texts(&layout, Values::Placeholder, web, now())
+                .into_iter()
+                .map(|text| text.text)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&web), ["21 C"]);
+        assert_eq!(shown(&WebValues::new()), ["–"]);
     }
 
     #[test]
@@ -326,7 +382,7 @@ mod tests {
             ],
             shapes: Vec::new(),
         };
-        let groups: Vec<_> = label_texts(&layout, Values::Placeholder, now())
+        let groups: Vec<_> = label_texts(&layout, Values::Placeholder, &WebValues::new(), now())
             .into_iter()
             .map(|text| text.group)
             .collect();

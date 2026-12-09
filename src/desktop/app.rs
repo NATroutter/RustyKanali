@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -10,7 +10,8 @@ use egui::vec2;
 use crate::device::{self, DisplayInterface, DisplayList, Model};
 use crate::download::DownloadProgress;
 use crate::error::{Error, ErrorKind};
-use crate::overlay::model::{SystemInfo, format_key};
+use crate::overlay::model::{SystemInfo, WebSource, format_key};
+use crate::overlay::text::WebValues;
 use crate::playback::media::DisplayStatus;
 use crate::playback::{
     ffmpeg,
@@ -24,9 +25,11 @@ use crate::settings;
 
 use super::process_job::ProcessJob;
 use super::system_info::editor::Editor;
+use super::system_info::web_sources::WebResponse;
 use super::tasks::{self, Choice, Event, Events, Work};
 use super::toasts::{Level, Toasts};
 use super::{
+    backup,
     cache::{self, Recent},
     crop, tray, update,
 };
@@ -176,6 +179,10 @@ pub struct Desktop {
     automatic_encoder: bool,
     encoder_job: Option<EncoderJob>,
     shortcut_busy: bool,
+    /// A backup or a restore runs on a worker.
+    backup_busy: bool,
+    /// A backup chosen for restore, waiting for the user to confirm.
+    restore_confirm: Option<(PathBuf, backup::Manifest)>,
     update_checks: bool,
     update_busy: bool,
     next_update: Instant,
@@ -227,6 +234,14 @@ pub struct Desktop {
     next_sensors: Instant,
     /// The latest value of each sensor in `sensors`, by id.
     readings: HashMap<String, Reading>,
+    /// The editor's last request of each web source, by name.
+    web_responses: HashMap<String, WebResponse>,
+    /// The last good body of each web source, for the canvas preview.
+    web_values: WebValues,
+    /// Sources with a request in flight.
+    web_busy: HashSet<String>,
+    /// The sources of the layout were requested since the page opened.
+    web_requested: bool,
     editor: Editor,
     /// The display format whose layout the editor history belongs to.
     editor_format: Format,
@@ -307,6 +322,8 @@ impl Desktop {
             automatic_encoder: settings::automatic_ffmpeg().unwrap_or(true),
             encoder_job: None,
             shortcut_busy: false,
+            backup_busy: false,
+            restore_confirm: None,
             update_checks: settings::update_checks().unwrap_or(true),
             update_busy: false,
             next_update: Instant::now(),
@@ -350,6 +367,10 @@ impl Desktop {
             sensors_busy: false,
             next_sensors: Instant::now(),
             readings: HashMap::new(),
+            web_responses: HashMap::new(),
+            web_values: WebValues::new(),
+            web_busy: HashSet::new(),
+            web_requested: false,
             editor: Editor::default(),
             editor_format: Format::Panorama,
             bake_pending: None,
@@ -419,19 +440,43 @@ impl Desktop {
         self.overlay_push = true;
     }
 
+    /// Requests a web source for the editor on its own thread. A second
+    /// request for a source in flight is ignored.
+    pub(super) fn request_source(&mut self, source: WebSource) {
+        if !self.web_busy.insert(source.name.clone()) {
+            return;
+        }
+        self.events.work(move |events| {
+            let result = crate::web::fetch(&source);
+            events.send(Event::WebFetched {
+                name: source.name,
+                result,
+            });
+        });
+    }
+
     /// The overlay for the display in use. Shapes stay out because they are
     /// baked into the media.
     fn overlay_config(&self) -> OverlayConfig {
+        let layout: crate::overlay::model::Layout = self
+            .system_info
+            .layouts
+            .get(format_key(self.playback_format()))
+            .map(|layout| layout.text_only())
+            .unwrap_or_default();
+        // Only the sources this layout reads go to the host, so unused secrets
+        // stay out of the service.
+        let web_sources =
+            super::system_info::web_sources::used_by(&self.system_info.web_sources, &layout)
+                .into_iter()
+                .cloned()
+                .collect();
         OverlayConfig {
             enabled: self.system_info.enabled,
             interval_seconds: self.system_info.interval_seconds,
             sensor_source: self.system_info.sensor_source.clone(),
-            layout: self
-                .system_info
-                .layouts
-                .get(format_key(self.playback_format()))
-                .map(|layout| layout.text_only())
-                .unwrap_or_default(),
+            layout,
+            web_sources,
         }
     }
 
@@ -834,6 +879,27 @@ impl Desktop {
                     }
                 }
             }
+            Event::WebFetched { name, result } => {
+                self.web_busy.remove(&name);
+                // The editor requests a source only when the page opens and
+                // after Save, so a failure means the saved request does not
+                // work. The preview then shows the fallback, not an old body.
+                match &result {
+                    Ok(fetched) => {
+                        self.web_values.insert(name.clone(), fetched.body.clone());
+                    }
+                    Err(_) => {
+                        self.web_values.remove(&name);
+                    }
+                }
+                self.web_responses.insert(
+                    name,
+                    WebResponse {
+                        result,
+                        at: Instant::now(),
+                    },
+                );
+            }
             Event::DownloadProgress(progress) => {
                 self.encoder_job = Some(EncoderJob::Downloading(Some(progress)));
             }
@@ -846,6 +912,49 @@ impl Desktop {
                     ),
                     Err(error) if error.kind() == ErrorKind::Canceled => {
                         self.toasts.push(Level::Info, error)
+                    }
+                    Err(error) => self.toasts.push(Level::Error, error),
+                }
+            }
+            Event::BackupCreated(result) => {
+                self.backup_busy = false;
+                match result {
+                    Ok(manifest) => self.toasts.push(
+                        Level::Success,
+                        format!("Backup saved with {} media.", manifest.media()),
+                    ),
+                    Err(error) => self.toasts.push(Level::Error, error),
+                }
+            }
+            Event::BackupInspected(path, result) => {
+                self.backup_busy = false;
+                match result {
+                    Ok(manifest) => self.restore_confirm = Some((path, manifest)),
+                    Err(error) => self.toasts.push(Level::Error, error),
+                }
+            }
+            Event::BackupRestored(result) => {
+                self.backup_busy = false;
+                match result {
+                    Ok(restored) => {
+                        self.reload_settings();
+                        let mut message =
+                            format!("Backup restored. {} media added.", restored.added);
+                        if restored.removed > 0 {
+                            message.push_str(&format!(
+                                " {} media not in the backup were removed.",
+                                restored.removed
+                            ));
+                        }
+                        if restored.skipped > 0 {
+                            message
+                                .push_str(&format!(" {} damaged media skipped.", restored.skipped));
+                        }
+                        if let Some(reason) = self.play_restored(&restored.playing) {
+                            message.push(' ');
+                            message.push_str(reason);
+                        }
+                        self.toasts.push(Level::Success, message);
                     }
                     Err(error) => self.toasts.push(Level::Error, error),
                 }
@@ -1226,6 +1335,7 @@ impl Desktop {
         ui.add_space(12.0);
         card(ui, |ui| self.device_card(ui));
         card(ui, |ui| self.general_card(ui));
+        card(ui, |ui| self.backup_card(ui));
         card(ui, |ui| self.service_card(ui));
         card(ui, |ui| self.ffmpeg_card(ui));
     }
@@ -1352,6 +1462,172 @@ impl Desktop {
                 }
             }
         });
+    }
+
+    fn backup_card(&mut self, ui: &mut egui::Ui) {
+        section(ui, "Backup and restore");
+        let idle = !self.backup_busy && !self.work_busy;
+        let (create, restore) = if self.backup_busy {
+            ("Working…", "Working…")
+        } else {
+            ("Create backup…", "Restore…")
+        };
+        settings_row(ui, "Back up everything", |ui| {
+            if ui.add_enabled(idle, egui::Button::new(create)).clicked()
+                && let Some(target) = rfd::FileDialog::new()
+                    .set_title("Save a RustyKanali backup")
+                    .set_file_name(backup::file_name(chrono::Local::now().date_naive()))
+                    .add_filter("Backup", &["zip"])
+                    .save_file()
+            {
+                let target = backup::with_zip_extension(target);
+                // What the display plays now, so a restore can play it again.
+                let playing: Vec<u128> = self
+                    .active
+                    .as_ref()
+                    .map(|layout| layout.items().map(|item| item.id).collect())
+                    .unwrap_or_default();
+                self.backup_busy = true;
+                self.events.work(move |events| {
+                    events.send(Event::BackupCreated(backup::create(&target, &playing)));
+                });
+            }
+            ui.label(RichText::new("Settings, layouts, web sources and media").color(MUTED));
+        });
+        ui.separator();
+        settings_row(ui, "Restore from backup", |ui| {
+            if ui.add_enabled(idle, egui::Button::new(restore)).clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .set_title("Choose a RustyKanali backup")
+                    .add_filter("Backup", &["zip"])
+                    .pick_file()
+            {
+                self.backup_busy = true;
+                self.events.work(move |events| {
+                    let manifest = backup::inspect(&path);
+                    events.send(Event::BackupInspected(path, manifest));
+                });
+            }
+        });
+        ui.label(
+            RichText::new(
+                "Backups contain web source header values such as API keys in plain text.",
+            )
+            .size(12.5)
+            .color(AMBER),
+        );
+    }
+
+    /// Asks before a restore replaces the settings.
+    fn restore_dialog(&mut self, ctx: &egui::Context) {
+        let Some((path, manifest)) = &self.restore_confirm else {
+            return;
+        };
+        let created = chrono::DateTime::parse_from_rfc3339(&manifest.created).map_or_else(
+            |_| manifest.created.clone(),
+            |time| time.format("%Y-%m-%d %H:%M").to_string(),
+        );
+        let mut restore = false;
+        let mut cancel = false;
+        let modal = view::editor_modal("backup-restore").show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.label(RichText::new("Restore this backup?").size(17.0).strong());
+            ui.add_space(4.0);
+            ui.label(format!(
+                "Made {created} with RustyKanali {}.",
+                manifest.app_version
+            ));
+            ui.label("Your settings, layouts and web sources are replaced.");
+            ui.label(format!(
+                "Your media library is replaced with the {} media in the backup. Media added after this backup is removed from it. Your original files stay.",
+                manifest.media()
+            ));
+            if !manifest.playing.is_empty() {
+                ui.label("The display plays what it played when the backup was made.");
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                cancel = ui.button("Cancel").clicked();
+                restore = ui.add(view::primary("Restore")).clicked();
+            });
+        });
+        if restore {
+            let path = path.clone();
+            self.backup_busy = true;
+            self.events.work(move |events| {
+                events.send(Event::BackupRestored(backup::restore(&path)));
+            });
+        }
+        if restore || cancel || modal.should_close() {
+            self.restore_confirm = None;
+        }
+    }
+
+    /// Plays the media the backup played, as a click on its Recent tile
+    /// would. That also paints the restored shapes in. Returns why it did
+    /// not play.
+    fn play_restored(&mut self, ids: &[u128]) -> Option<&'static str> {
+        if ids.is_empty() {
+            return None;
+        }
+        let items: Option<Vec<Recent>> =
+            ids.iter().map(|id| cache::find_shown(*id, None)).collect();
+        let layout = match items.as_deref() {
+            Some([full]) => Layout::Full(full.clone()),
+            Some([left, right]) => Layout::Split(left.clone(), right.clone()),
+            _ => {
+                return Some("The media the backup played is missing, so playback did not change.");
+            }
+        };
+        if !self.can_control_display() {
+            return Some("Connect the display to play the backup's media.");
+        }
+        let split = matches!(layout, Layout::Split(..));
+        let fits = Target::new(self.playback_format(), split)
+            .is_some_and(|target| layout.items().all(|item| item.target == target));
+        if !fits {
+            return Some(
+                "The backup's media is for another display size, so playback did not change.",
+            );
+        }
+        self.play_recent(layout);
+        None
+    }
+
+    /// Reads the restored settings and media library as at start, then
+    /// sends the restored overlay to the display.
+    fn reload_settings(&mut self) {
+        match settings::system_info() {
+            Ok(info) => self.system_info = info,
+            Err(error) => log::warn!("Could not read the restored system info. {error}"),
+        }
+        self.update_checks = settings::update_checks().unwrap_or(true);
+        self.close_to_tray = settings::close_to_tray().unwrap_or(true);
+        self.automatic_encoder = settings::automatic_ffmpeg().unwrap_or(true);
+        self.encoder = settings::configured_ffmpeg().ok().flatten();
+        self.folder = self
+            .encoder
+            .as_ref()
+            .and_then(|path| path.parent().map(PathBuf::from))
+            .or_else(|| settings::default_install_folder().ok());
+        let context = self.events.context.clone();
+        self.recent = cache::recent()
+            .into_iter()
+            .map(|item| RecentTile::new(&context, item))
+            .collect();
+        self.recent_offset = 0.0;
+        // The chosen media may be gone with the replaced library. Reading
+        // the display finds what it plays again.
+        self.choices = [None, None, None];
+        self.previews = [None, None, None];
+        self.read_display = true;
+        self.editor = Editor::default();
+        self.web_responses.clear();
+        self.web_values.clear();
+        self.web_busy.clear();
+        self.web_requested = false;
+        // Also when off, so a display that showed the old overlay stops.
+        self.push_overlay();
     }
 
     fn change_service(&mut self, change: ServiceChange) {
@@ -1716,7 +1992,11 @@ impl eframe::App for Desktop {
         self.render_window(ctx);
         self.poll_updates(ctx);
         self.crop_dialog(ctx);
-        self.sensors_wanted = self.page == Page::SystemInfo && self.editor.preview_live;
+        self.restore_dialog(ctx);
+        self.sensors_wanted = self.page == Page::SystemInfo;
+        if self.page != Page::SystemInfo {
+            self.web_requested = false;
+        }
         self.poll_overlay();
         self.dispatch();
         self.toasts.show(ctx);

@@ -17,11 +17,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::device::{self, DisplayList, MAX_DISPLAY_KEY, VerifiedDisplay};
 use crate::error::{Error, ErrorKind, Result};
-use crate::overlay::model::{Layout as OverlayLayout, nearest_interval};
+use crate::overlay::model::{Layout as OverlayLayout, WebSource, nearest_interval};
 use crate::playback::media::{DisplayStatus, Layout, MAX_LAYOUT_PAYLOAD, Prepared};
 
-/// Largest body of any message other than a media upload.
-const MAX_BODY: usize = 64 * 1024;
+/// Largest body of any message other than a media upload. Sixteen web sources
+/// at their limits fit with room to spare.
+const MAX_BODY: usize = 1024 * 1024;
 const HEADER_SIZE: usize = 5;
 
 /// The live overlay that the host keeps on the display.
@@ -35,6 +36,9 @@ pub struct OverlayConfig {
     pub sensor_source: String,
     /// Text elements only. Shapes are baked into the media.
     pub layout: OverlayLayout,
+    /// The web sources that the layout's Web data elements read.
+    #[serde(default)]
+    pub web_sources: Vec<WebSource>,
 }
 
 fn default_source() -> String {
@@ -48,6 +52,7 @@ impl OverlayConfig {
         self.interval_seconds = nearest_interval(self.interval_seconds);
         crate::sensors::check_source(&self.sensor_source)?;
         self.layout.validate()?;
+        crate::overlay::model::validate_sources(&self.web_sources)?;
         Ok(self)
     }
 }

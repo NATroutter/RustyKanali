@@ -5,9 +5,10 @@ use std::collections::BTreeMap;
 use super::canvas::CanvasState;
 use super::geometry::{ElementRef, move_rect};
 use super::history::History;
+use super::sources_window::SourcesWindow;
 use crate::overlay::model::{
-    Align, ClockFormat, Fill, Font, Layout, MAX_SHAPES, MAX_TEXTS, Outline, Rect, Rgb,
-    ShapeElement, ShapeKind, TextBackground, TextElement, TextKind, TextStyle, UnitMode,
+    Align, ClockFormat, DEFAULT_FALLBACK, Fill, Font, Layout, MAX_SHAPES, MAX_TEXTS, Outline, Rect,
+    Rgb, ShapeElement, ShapeKind, TextBackground, TextElement, TextKind, TextStyle, UnitMode,
 };
 
 const WHITE: Rgb = Rgb(0xFFFFFF);
@@ -20,10 +21,10 @@ pub struct Editor {
     pub grid: u32,
     pub snap: bool,
     pub show_grid: bool,
+    /// How strong the grid lines are, in percent.
+    pub grid_opacity: u8,
     pub hide_texts: bool,
     pub hide_shapes: bool,
-    /// Show live sensor values on the canvas instead of sample values.
-    pub preview_live: bool,
     pub history: History,
     pub canvas: CanvasState,
     /// The pointer on the canvas in display pixels, from the last frame.
@@ -40,6 +41,12 @@ pub struct Editor {
     pub confirm_reset: bool,
     /// The shapes in the media on the display, by format key, for Discard.
     pub baked_shapes: BTreeMap<String, Vec<ShapeElement>>,
+    /// The source a new Web data element reads: the first one, or none.
+    pub web_source: String,
+    /// Opens the Manage sources window on the next frame, with this source
+    /// selected when it exists.
+    pub open_sources: Option<String>,
+    pub sources: SourcesWindow,
     next_id: u32,
 }
 
@@ -50,9 +57,9 @@ impl Default for Editor {
             grid: DEFAULT_GRID,
             snap: true,
             show_grid: true,
+            grid_opacity: 100,
             hide_texts: false,
             hide_shapes: false,
-            preview_live: true,
             history: History::default(),
             canvas: CanvasState::default(),
             cursor: None,
@@ -63,6 +70,9 @@ impl Default for Editor {
             source_error: None,
             confirm_reset: false,
             baked_shapes: BTreeMap::new(),
+            web_source: String::new(),
+            open_sources: None,
+            sources: SourcesWindow::default(),
             next_id: 1,
         }
     }
@@ -87,6 +97,15 @@ impl Editor {
     pub fn clock_kind() -> TextKind {
         TextKind::Clock {
             format: ClockFormat::Time24,
+        }
+    }
+
+    pub fn web_kind(source: String) -> TextKind {
+        TextKind::Web {
+            source,
+            template: String::new(),
+            decimals: None,
+            fallback: DEFAULT_FALLBACK.into(),
         }
     }
 

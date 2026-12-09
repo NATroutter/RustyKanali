@@ -61,6 +61,62 @@ impl Default for Settings {
     }
 }
 
+/// The per-user data folder that holds the settings and the media cache.
+pub fn data_directory() -> io::Result<PathBuf> {
+    directory()
+}
+
+/// The settings in `directory` as a backup holds them. Settings of older
+/// versions are included, and a missing file gives the defaults.
+pub fn backup_bytes_at(directory: &Path) -> io::Result<Vec<u8>> {
+    let mut contents = serde_json::to_vec_pretty(&load(directory)?)?;
+    contents.push(b'\n');
+    Ok(contents)
+}
+
+/// Settings read from a backup, ready for [`restore_at`].
+pub struct BackupSettings(Settings);
+
+/// Reads the settings of a backup. A damaged file is an error here, unlike
+/// at start, because a restore must not replace good settings with the
+/// defaults.
+pub fn parse_backup(bytes: &[u8]) -> Result<BackupSettings, String> {
+    serde_json::from_slice(bytes)
+        .map(BackupSettings)
+        .map_err(|error| format!("The settings in the backup are damaged. {error}"))
+}
+
+/// Replaces the settings in `directory` with those of a backup. Values that
+/// belong to this PC stay: the chosen display, whether the service resumes
+/// playback, and the FFmpeg choice when it works here or the backup's does
+/// not.
+pub fn restore_at(directory: &Path, backup: BackupSettings) -> io::Result<()> {
+    let BackupSettings(mut restored) = backup;
+    restored.system_info.sanitize();
+    update(directory, |settings| {
+        restored.preferred_display = settings.preferred_display.take();
+        restored.service_playback = settings.service_playback;
+        // Which shapes are painted into the media on this PC's display.
+        restored.system_info.baked_hashes = std::mem::take(&mut settings.system_info.baked_hashes);
+        // A chosen FFmpeg file that exists here is known to work. Automatic
+        // mode depends on PATH, which differs between PCs.
+        let works_here = !settings.automatic_ffmpeg
+            && settings
+                .ffmpeg_path
+                .as_ref()
+                .is_some_and(|path| path.is_file());
+        let usable = match &restored.ffmpeg_path {
+            Some(path) => path.is_file(),
+            None => restored.automatic_ffmpeg,
+        };
+        if works_here || !usable {
+            restored.ffmpeg_path = settings.ffmpeg_path.take();
+            restored.automatic_ffmpeg = settings.automatic_ffmpeg;
+        }
+        *settings = restored;
+    })
+}
+
 /// Per-user data folder.
 #[cfg(windows)]
 fn directory() -> io::Result<PathBuf> {

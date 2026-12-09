@@ -59,8 +59,21 @@ pub enum Event {
     /// Shapes over black went to a display of the format, with their hash.
     BakeDone(Format, Result<u64>),
     SensorsListed(Result<Vec<Sensor>>),
+    /// A web source request of the editor finished.
+    WebFetched {
+        name: String,
+        result: Result<crate::web::Fetched, String>,
+    },
     #[cfg_attr(not(windows), allow(dead_code))]
     ShortcutDone(Result<PathBuf>),
+    /// A backup was written.
+    BackupCreated(std::result::Result<super::backup::Manifest, String>),
+    /// The contents of a backup chosen for restore, to confirm first.
+    BackupInspected(
+        PathBuf,
+        std::result::Result<super::backup::Manifest, String>,
+    ),
+    BackupRestored(std::result::Result<super::backup::Restored, String>),
     UpdateChecked {
         manual: bool,
         result: Result<Option<update::Release>>,

@@ -1,5 +1,6 @@
 //! The System info page: header, element library, layers and canvas area.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use eframe::egui::{
@@ -14,6 +15,8 @@ use super::geometry::ElementRef;
 use super::history::History;
 use super::library::{LayerRow, LibraryItem, layer_rows};
 use super::panel;
+use super::sources_window;
+use super::web_sources::WebResponse;
 use super::widgets::{
     CONTROL_HEIGHT, Icon, NO_DRAG, caps, card, check, compact, dot_label, icon_button, paint_icon,
     pill, tag,
@@ -22,8 +25,8 @@ use crate::desktop::app::view::{
     ACCENT, AMBER, BORDER, GREEN, HOVER, INSET, MUTED, SELECTED, SURFACE, TEXT, editor_modal,
     primary,
 };
-use crate::overlay::model::{INTERVALS, Layout, SystemInfo, format_key};
-use crate::overlay::text::Values;
+use crate::overlay::model::{INTERVALS, Layout, SystemInfo, WebSource, format_key};
+use crate::overlay::text::{Values, WebValues};
 use crate::playback::media::Format;
 use crate::sensors::Sensor;
 
@@ -44,7 +47,7 @@ const MIN_STACKED_PANEL: f32 = 300.0;
 /// The page margin above and below, set by the app around every page.
 const PAGE_MARGIN: f32 = 24.0;
 /// The grid steps the user can choose, in display pixels.
-const GRIDS: [u32; 4] = [10, 20, 40, 80];
+const GRIDS: [u32; 5] = [5, 10, 20, 40, 80];
 
 /// Whether the shapes on the canvas differ from the shapes in the media.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +85,10 @@ pub struct PageState<'a> {
     pub apply: ApplyState,
     /// "Text sent", or why the text did not reach the display.
     pub text_status: Result<String, String>,
+    /// The editor's last request of each web source.
+    pub web_responses: &'a HashMap<String, WebResponse>,
+    /// The last good body of each web source.
+    pub web_values: &'a WebValues,
 }
 
 /// Progress of "Apply to media".
@@ -101,6 +108,10 @@ pub struct Outcome {
     pub test_source: bool,
     /// "Apply to media" was pressed.
     pub apply_shapes: bool,
+    /// Web sources to request now, by name.
+    pub request_sources: Vec<String>,
+    /// Unsaved sources from the Manage sources window to request now.
+    pub request_drafts: Vec<WebSource>,
     pub errors: Vec<String>,
 }
 
@@ -125,6 +136,8 @@ pub fn show(ui: &mut Ui, state: PageState<'_>) -> Outcome {
         playing,
         apply,
         text_status,
+        web_responses,
+        web_values,
     } = state;
     compact(ui);
     // The top of the page content, above any notice the app shows first.
@@ -203,6 +216,11 @@ pub fn show(ui: &mut Ui, state: PageState<'_>) -> Outcome {
         .max(MIN_WORK_HEIGHT);
     let mut properties = panel::PanelResponse::default();
     let sensor_source = &mut info.sensor_source;
+    let web_source_list = &info.web_sources;
+    editor.web_source = web_source_list
+        .first()
+        .map(|source| source.name.clone())
+        .unwrap_or_default();
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = GAP;
         column(ui, LEFT_PANEL, height, |ui| {
@@ -218,6 +236,9 @@ pub fn show(ui: &mut Ui, state: PageState<'_>) -> Outcome {
             sensors,
             sensors_error,
             sensor_source,
+            web_sources: web_source_list,
+            web_responses,
+            web_values,
         });
         ui.add_space(inset);
         column(ui, center_width, height, |ui| {
@@ -226,7 +247,11 @@ pub fn show(ui: &mut Ui, state: PageState<'_>) -> Outcome {
             } else {
                 Background::None
             };
-            let canvas = canvas::show(ui, editor, layout, display, background, values, interval);
+            let live = canvas::LiveValues {
+                sensors: values,
+                web: web_values,
+            };
+            let canvas = canvas::show(ui, editor, layout, display, background, live, interval);
             outcome.changed |= canvas.text_changed || canvas.shapes_changed;
             editor.cursor = canvas.cursor;
             if let Some((item, at)) = canvas.drop {
@@ -253,6 +278,7 @@ pub fn show(ui: &mut Ui, state: PageState<'_>) -> Outcome {
     outcome.changed |=
         properties.text_changed || properties.shapes_changed || properties.test_source;
     outcome.test_source = properties.test_source;
+    outcome.request_sources.extend(properties.request_source);
     outcome.errors.extend(properties.error);
     if properties.import {
         import(editor, layout, display, &mut outcome);
@@ -265,6 +291,23 @@ pub fn show(ui: &mut Ui, state: PageState<'_>) -> Outcome {
     }
     reset_dialog(ui, editor, layout, &mut outcome);
     element_keys(ui, editor, layout, display, &mut outcome);
+    if let Some(select) = editor.open_sources.take() {
+        editor.sources.open(&info.web_sources, &select);
+    }
+    let sources = sources_window::show(ui.ctx(), &mut editor.sources, info, web_responses);
+    // Saved sources go to the settings and the display with the layout.
+    outcome.changed |= sources.saved;
+    outcome.request_drafts.extend(sources.request);
+    if sources.saved
+        && let Some(layout) = info.layouts.get(key)
+    {
+        // Renamed and changed sources need a fresh response for the preview.
+        outcome.request_sources.extend(
+            super::web_sources::used_by(&info.web_sources, layout)
+                .into_iter()
+                .map(|source| source.name.clone()),
+        );
+    }
     outcome
 }
 
@@ -615,6 +658,10 @@ fn canvas_bar(ui: &mut Ui, editor: &mut Editor, display_name: &str, display: (u3
                     .on_hover_text("Hold Alt while dragging to place freely");
                 ui.add_space(4.0);
                 check(ui, &mut editor.show_grid, "Show grid", 12.0);
+                ui.add_space(4.0);
+                ui.add_enabled_ui(editor.show_grid, |ui| {
+                    grid_opacity(ui, &mut editor.grid_opacity);
+                });
                 // The display and the pointer position only show when they fit.
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 14.0;
@@ -650,6 +697,27 @@ fn canvas_bar(ui: &mut Ui, editor: &mut Editor, display_name: &str, display: (u3
                 });
             });
         });
+}
+
+/// A short slider for the grid opacity with its value.
+fn grid_opacity(ui: &mut Ui, opacity: &mut u8) {
+    ui.spacing_mut().item_spacing.x = 6.0;
+    ui.label(RichText::new("Opacity").size(12.0).color(MUTED));
+    ui.spacing_mut().slider_width = 72.0;
+    ui.add(
+        egui::Slider::new(opacity, 10..=100)
+            .show_value(false)
+            .trailing_fill(true),
+    )
+    .on_hover_text("How strong the grid lines are");
+    let (rect, _) = ui.allocate_exact_size(vec2(34.0, CONTROL_HEIGHT), Sense::hover());
+    ui.painter_at(rect).text(
+        rect.left_center(),
+        egui::Align2::LEFT_CENTER,
+        format!("{opacity}%"),
+        egui::FontId::proportional(12.0),
+        MUTED,
+    );
 }
 
 fn header(ui: &mut Ui, info: &mut SystemInfo, history: &History, live: bool) -> HeaderAction {
@@ -807,6 +875,7 @@ fn item_icon(item: LibraryItem) -> Icon {
         LibraryItem::Sensor => Icon::Sensor,
         LibraryItem::Text => Icon::Text,
         LibraryItem::Clock => Icon::Clock,
+        LibraryItem::Web => Icon::Web,
         LibraryItem::Rectangle => Icon::Rectangle,
         LibraryItem::Ellipse => Icon::Ellipse,
         LibraryItem::Line => Icon::Line,

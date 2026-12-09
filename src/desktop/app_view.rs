@@ -1,8 +1,10 @@
 use crate::error::ErrorKind;
+use crate::overlay::model::format_key;
 use crate::overlay::text::Values;
 
 use super::super::system_info::canvas::Background;
 use super::super::system_info::page::ApplyState;
+use super::super::system_info::web_sources;
 
 /// How long "Shapes applied to the display." stays.
 const SHAPES_APPLIED_NOTICE: Duration = Duration::from_secs(4);
@@ -232,6 +234,25 @@ impl Desktop {
             self.editor.forget();
             self.editor_format = format;
         }
+        if !self.web_requested {
+            // Each source of the layout once when the page opens, so the
+            // preview and the fields tree have data.
+            self.web_requested = true;
+            let used: Vec<_> = self
+                .system_info
+                .layouts
+                .get(format_key(format))
+                .map(|layout| {
+                    web_sources::used_by(&self.system_info.web_sources, layout)
+                        .into_iter()
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            for source in used {
+                self.request_source(source);
+            }
+        }
         let display_name = self
             .devices
             .as_ref()
@@ -239,7 +260,8 @@ impl Desktop {
             .and_then(|models| models.iter().find(|model| model.format == format))
             .map_or_else(|| format_name(format), |model| model.name);
         let live = self.sensors_error.is_none() && !self.sensors.is_empty();
-        let values = if self.editor.preview_live && !self.readings.is_empty() {
+        // Placeholder values only show until the first sensor reading.
+        let values = if !self.readings.is_empty() {
             Values::Live(&self.readings)
         } else {
             Values::Placeholder
@@ -298,8 +320,18 @@ impl Desktop {
                 playing,
                 apply,
                 text_status,
+                web_responses: &self.web_responses,
+                web_values: &self.web_values,
             },
         );
+        for name in outcome.request_sources {
+            if let Some(source) = web_sources::find(&self.system_info.web_sources, &name) {
+                self.request_source(source.clone());
+            }
+        }
+        for source in outcome.request_drafts {
+            self.request_source(source);
+        }
         if outcome.apply_shapes {
             self.apply_shapes();
         }

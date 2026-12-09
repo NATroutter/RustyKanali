@@ -12,6 +12,10 @@ const LIMIT: usize = 24;
 /// makes.
 const MAX_THUMBNAIL: usize = 1024 * 1024;
 const HEADER_SIZE: usize = 12;
+/// The largest record: the header, the longest name, the largest
+/// thumbnail and the largest stream.
+pub const MAX_RECORD: u64 =
+    (HEADER_SIZE + u16::MAX as usize + MAX_THUMBNAIL + media::MAX_MEDIA_STREAM) as u64;
 
 #[derive(Clone)]
 pub struct Recent {
@@ -119,6 +123,11 @@ fn recent_at(directory: &Path) -> Vec<(SystemTime, Layout<Recent>, PathBuf)> {
     records
         .sort_unstable_by_key(|(modified, _, path)| (std::cmp::Reverse(*modified), path.clone()));
     records
+}
+
+/// Whether `path` holds a media record that the cache can read.
+pub fn check_record(path: &Path, id: u128) -> bool {
+    open(path, id).is_ok()
 }
 
 fn open(path: &Path, id: u128) -> io::Result<(File, Recent, u8)> {

@@ -22,6 +22,9 @@ pub const MIN_LIST_WIDTH: f32 = 140.0;
 /// Space around an open list: the gap to the button, the frame margin and
 /// border, and a little room from the window edge.
 const CHROME: f32 = 4.0 + 12.0 + 2.0 + 8.0;
+/// Width of a button beside its text: the left padding, the chevron and
+/// the gaps around it, as `paint_button` lays them out.
+const TEXT_ROOM: f32 = 40.0;
 /// Where the open list's room is kept. Only one list is open at a time.
 const ROOM_ID: &str = "system-info-dropdown-room";
 
@@ -260,7 +263,8 @@ pub fn search(ui: &mut Ui, text: &mut String, hint: &str) -> Response {
     response
 }
 
-/// A select with fixed options. Returns whether the value changed.
+/// A select with fixed options. Returns whether the value changed. It is
+/// at least as wide as its longest label needs, so no label is clipped.
 pub fn select<T: PartialEq + Copy>(
     ui: &mut Ui,
     id_salt: impl Hash,
@@ -269,6 +273,17 @@ pub fn select<T: PartialEq + Copy>(
     width: f32,
     look: Look,
 ) -> bool {
+    let font = TextStyle::Body.resolve(ui.style());
+    let widest = options
+        .iter()
+        .map(|(_, label)| {
+            ui.painter()
+                .layout_no_wrap((*label).to_owned(), font.clone(), TEXT)
+                .size()
+                .x
+        })
+        .fold(0.0_f32, f32::max);
+    let width = width.max((widest + TEXT_ROOM).ceil());
     let current = options
         .iter()
         .find(|(option, _)| option == value)

@@ -17,17 +17,20 @@ eframe = { version = "0.33.3", default-features = false, features = ["accesskit"
 image = { version = "0.25", default-features = false, features = ["ico", "png"] }
 log = { version = "0.4", features = ["std"] }
 raw-window-handle = "0.6"
+# ring builds with a C compiler alone. The default aws-lc provider also needs CMake.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = { version = "0.11", default-features = false }
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
+ureq = { version = "3", default-features = false, features = ["gzip", "rustls-no-provider", "rustls-webpki-roots"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(windows)'.dependencies]
 rfd = { version = "0.16", default-features = false }
 tray-icon = { version = "0.28", default-features = false }
 windows = { version = "0.61", default-features = false, features = ["Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell"] }
 windows-sys = { version = "0.61", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Properties", "Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Pipes", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_Services", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
-zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.33.3", default-features = false, features = ["wayland", "x11"] }
@@ -37,9 +40,6 @@ ksni = { version = "0.3", default-features = false, features = ["async-io", "blo
 libc = "0.2"
 nusb = "0.2"
 rfd = { version = "0.16", default-features = false, features = ["xdg-portal", "async-std"] }
-# ring builds with a C compiler alone. The default aws-lc provider also needs CMake.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-ureq = { version = "3", default-features = false, features = ["gzip", "rustls-no-provider", "rustls-webpki-roots"] }
 
 # Debian and Ubuntu package, built with cargo-deb.
 [package.metadata.deb]

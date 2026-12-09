@@ -23,7 +23,7 @@ use crate::overlay::model::{
     Align, Direction, Layout, Rect as ElementRect, Rgb, TextBackground, TextElement, TextKind,
 };
 use crate::overlay::shapes::{render_scaled, to_rgba_unpremultiplied};
-use crate::overlay::text::{Values, label_texts};
+use crate::overlay::text::{Values, WebValues, label_texts};
 
 /// Corner radius of the canvas frame.
 const CORNER: u8 = 6;
@@ -34,10 +34,13 @@ const HANDLE_SIZE: f32 = 9.0;
 const SAME_SPOT: f32 = 3.0;
 /// Nudges closer together than this make one undo step.
 const NUDGE_BURST: Duration = Duration::from_millis(800);
-/// Grid dots closer than this, in canvas points, are left out.
-const MIN_DOT_SPACING: f32 = 6.0;
-/// Every this many grid steps a line is drawn.
+/// Every this many grid steps a brighter line is drawn.
 const MAJOR_STEP: u32 = 4;
+/// Alpha of the grid lines at full grid opacity.
+const MINOR_ALPHA: f32 = 26.0;
+const MAJOR_ALPHA: f32 = 60.0;
+/// Grid lines closer than this, in canvas points, are drawn fainter.
+const DENSE_SPACING: f32 = 8.0;
 
 /// The media picture behind the layout.
 #[derive(Clone, Copy)]
@@ -46,16 +49,6 @@ pub enum Background<'a> {
     Full(&'a TextureHandle),
     /// Side A on the left half and side B on the right half.
     Split(Option<&'a TextureHandle>, Option<&'a TextureHandle>),
-}
-
-impl Background<'_> {
-    fn is_some(self) -> bool {
-        match self {
-            Self::None => false,
-            Self::Full(_) => true,
-            Self::Split(left, right) => left.is_some() || right.is_some(),
-        }
-    }
 }
 
 /// Canvas state kept between frames.
@@ -102,13 +95,21 @@ impl CanvasResponse {
     }
 }
 
+/// The values that the texts on the canvas show.
+#[derive(Clone, Copy)]
+pub struct LiveValues<'a> {
+    pub sensors: Values<'a>,
+    /// The last good body of each web source.
+    pub web: &'a WebValues,
+}
+
 pub fn show(
     ui: &mut Ui,
     editor: &mut Editor,
     layout: &mut Layout,
     display: (u32, u32),
     background: Background<'_>,
-    values: Values<'_>,
+    values: LiveValues<'_>,
     interval: Duration,
 ) -> CanvasResponse {
     let mut result = CanvasResponse::default();
@@ -210,7 +211,7 @@ pub fn show(
         );
     }
     if editor.show_grid {
-        paint_grid(&painter, canvas, display, editor.grid);
+        paint_grid(&painter, canvas, display, editor.grid, editor.grid_opacity);
     }
     if !editor.hide_texts {
         let (now, until_next) = preview_clock(
@@ -260,15 +261,6 @@ pub fn show(
                 StrokeKind::Inside,
             );
         }
-    }
-    if background.is_some() {
-        painter.text(
-            canvas.left_bottom() + vec2(8.0, -6.0),
-            egui::Align2::LEFT_BOTTOM,
-            "Background: frame from current media",
-            FontId::proportional(11.0),
-            Color32::from_white_alpha(140),
-        );
     }
     let dropping = response.dnd_hover_payload::<LibraryItem>().is_some();
     painter.rect_stroke(
@@ -560,40 +552,37 @@ fn shapes_texture<'a>(
         .texture
 }
 
-/// Grid dots every step, a line every [`MAJOR_STEP`] steps and dashed
-/// center lines.
-fn paint_grid(painter: &Painter, canvas: Rect, display: (u32, u32), grid: u32) {
-    if grid == 0 {
+/// A line at every grid step, so the lines show exactly where elements
+/// snap, a brighter line every [`MAJOR_STEP`] steps and dashed center
+/// lines. `opacity` is in percent.
+fn paint_grid(painter: &Painter, canvas: Rect, display: (u32, u32), grid: u32, opacity: u8) {
+    if grid == 0 || opacity == 0 {
         return;
     }
+    let strength = f32::from(opacity.min(100)) / 100.0;
     let scale = canvas.width() / display.0 as f32;
     let step = grid as f32 * scale;
-    let line = Stroke::new(1.0_f32, Color32::from_white_alpha(18));
-    let dot = Color32::from_white_alpha(46);
-    let columns = display.0 / grid;
-    let rows = display.1 / grid;
-    for column in 0..=columns {
-        if column % MAJOR_STEP == 0 {
-            let x = canvas.left() + column as f32 * step;
-            painter.line_segment([pos2(x, canvas.top()), pos2(x, canvas.bottom())], line);
-        }
+    // Dense lines are fainter, so a small grid does not cover the canvas.
+    let density = (step / DENSE_SPACING).clamp(0.35, 1.0);
+    let stroke =
+        |alpha: f32| Stroke::new(1.0_f32, Color32::from_white_alpha((alpha * strength) as u8));
+    let (minor, major) = (stroke(MINOR_ALPHA * density), stroke(MAJOR_ALPHA));
+    for column in 0..=display.0 / grid {
+        let x = canvas.left() + column as f32 * step;
+        let line = if column % MAJOR_STEP == 0 {
+            major
+        } else {
+            minor
+        };
+        painter.line_segment([pos2(x, canvas.top()), pos2(x, canvas.bottom())], line);
     }
-    for row in 0..=rows {
-        if row % MAJOR_STEP == 0 {
-            let y = canvas.top() + row as f32 * step;
-            painter.line_segment([pos2(canvas.left(), y), pos2(canvas.right(), y)], line);
-        }
-    }
-    if step >= MIN_DOT_SPACING {
-        for column in 0..=columns {
-            for row in 0..=rows {
-                let center = canvas.min + vec2(column as f32 * step, row as f32 * step);
-                painter.rect_filled(Rect::from_center_size(center, vec2(1.5, 1.5)), 0, dot);
-            }
-        }
+    for row in 0..=display.1 / grid {
+        let y = canvas.top() + row as f32 * step;
+        let line = if row % MAJOR_STEP == 0 { major } else { minor };
+        painter.line_segment([pos2(canvas.left(), y), pos2(canvas.right(), y)], line);
     }
     let center = canvas.center();
-    let dashes = Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.45));
+    let dashes = Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.45 * strength));
     painter.extend(Shape::dashed_line(
         &[
             pos2(center.x, canvas.top()),
@@ -645,11 +634,11 @@ fn paint_texts(
     layout: &Layout,
     canvas: Rect,
     display: (u32, u32),
-    values: Values<'_>,
+    values: LiveValues<'_>,
     now: NaiveDateTime,
 ) {
     let scale = canvas.width() / display.0 as f32;
-    let texts = label_texts(layout, values, now);
+    let texts = label_texts(layout, values.sensors, values.web, now);
     for (index, element) in layout.texts.iter().enumerate() {
         let group = group_id(index);
         let rect = to_canvas(element.rect, canvas, display);

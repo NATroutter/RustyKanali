@@ -1,4 +1,5 @@
 mod app;
+mod backup;
 mod cache;
 mod crop;
 mod process_job;

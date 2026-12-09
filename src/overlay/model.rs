@@ -25,6 +25,25 @@ pub const MAX_OUTLINE: u16 = 50;
 pub const MAX_LINE_THICKNESS: u16 = 200;
 pub const MAX_PERCENT: u8 = 100;
 pub const MAX_ANGLE: u16 = 359;
+/// Web sources: how many, and the limits of one request.
+pub const MAX_SOURCES: usize = 16;
+pub const MAX_HEADERS: usize = 32;
+pub const MAX_REQUEST_BODY: usize = 16 * 1024;
+pub const MAX_RESPONSE: usize = 1024 * 1024;
+pub const MAX_SOURCE_NAME: usize = 40;
+pub const MAX_URL: usize = 2048;
+/// Longest header name or value.
+pub const MAX_HEADER_TEXT: usize = 8 * 1024;
+pub const MAX_TIMEOUT: u16 = 60;
+pub const DEFAULT_TIMEOUT: u16 = 10;
+pub const MIN_REFRESH: u32 = 5;
+pub const MAX_REFRESH: u32 = 86_400;
+pub const DEFAULT_REFRESH: u32 = 60;
+/// Longest template of a Web data element. Deep JSON paths make long
+/// templates. The text shown is still at most [`MAX_STATIC_CHARS`].
+pub const MAX_TEMPLATE: usize = 1024;
+/// What a Web data element shows when it has no value.
+pub const DEFAULT_FALLBACK: &str = "–";
 /// The update intervals the user can choose, in seconds.
 pub const INTERVALS: [u8; 4] = [1, 2, 5, 10];
 pub const DEFAULT_INTERVAL: u8 = 2;
@@ -111,6 +130,160 @@ pub enum TextKind {
     Clock {
         format: ClockFormat,
     },
+    /// Text from a web source. `template` holds `{path}` placeholders.
+    Web {
+        source: String,
+        template: String,
+        /// `None` shows numbers as the server sent them.
+        decimals: Option<u8>,
+        fallback: String,
+    },
+}
+
+/// The HTTP method of a web source.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Method {
+    #[default]
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+}
+
+impl Method {
+    pub const ALL: [Self; 5] = [Self::Get, Self::Post, Self::Put, Self::Patch, Self::Delete];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Patch => "PATCH",
+            Self::Delete => "DELETE",
+        }
+    }
+
+    /// Whether requests of this method carry the source's body.
+    pub fn has_body(self) -> bool {
+        matches!(self, Self::Post | Self::Put | Self::Patch)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct Header {
+    pub name: String,
+    pub value: String,
+    /// Hidden in the editor once saved and never logged.
+    pub secret: bool,
+}
+
+/// A named request whose JSON response Web data elements show.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct WebSource {
+    pub name: String,
+    pub method: Method,
+    pub url: String,
+    pub headers: Vec<Header>,
+    pub body: String,
+    pub timeout_seconds: u16,
+    pub refresh_seconds: u32,
+    /// For self-signed home servers. The connection is not verified.
+    pub skip_certificate_check: bool,
+}
+
+impl Default for WebSource {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            method: Method::Get,
+            url: String::new(),
+            headers: Vec::new(),
+            body: String::new(),
+            timeout_seconds: DEFAULT_TIMEOUT,
+            refresh_seconds: DEFAULT_REFRESH,
+            skip_certificate_check: false,
+        }
+    }
+}
+
+/// Checks web sources against their limits. Names must be unique, ignoring
+/// case and surrounding spaces.
+pub fn validate_sources(sources: &[WebSource]) -> Result<(), String> {
+    if sources.len() > MAX_SOURCES {
+        return Err(format!("At most {MAX_SOURCES} web sources."));
+    }
+    let mut names = BTreeSet::new();
+    for source in sources {
+        let name = source.name.trim();
+        if name.is_empty() {
+            return Err("Every web source needs a name.".into());
+        }
+        if name.chars().count() > MAX_SOURCE_NAME {
+            return Err(format!(
+                "A web source name holds at most {MAX_SOURCE_NAME} characters."
+            ));
+        }
+        if !names.insert(name.to_lowercase()) {
+            return Err(format!("Two web sources are named \"{name}\"."));
+        }
+        let url = source.url.trim();
+        let scheme = url.get(..8).map(str::to_ascii_lowercase);
+        let web = scheme
+            .as_deref()
+            .is_some_and(|start| start == "https://" || start.starts_with("http://"));
+        if !web || url.len() <= "http://".len() {
+            return Err(format!(
+                "The address of \"{name}\" must start with http:// or https://."
+            ));
+        }
+        if url.len() > MAX_URL {
+            return Err(format!(
+                "The address of \"{name}\" is longer than {MAX_URL} characters."
+            ));
+        }
+        if source.headers.len() > MAX_HEADERS {
+            return Err(format!("\"{name}\" has more than {MAX_HEADERS} headers."));
+        }
+        for header in &source.headers {
+            let token = !header.name.is_empty()
+                && header
+                    .name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte));
+            if !token || header.name.len() > MAX_HEADER_TEXT {
+                return Err(format!("\"{name}\" has an invalid header name."));
+            }
+            if header.value.len() > MAX_HEADER_TEXT
+                || header.value.chars().any(|c| c == '\r' || c == '\n')
+            {
+                return Err(format!(
+                    "The {} header of \"{name}\" has an invalid value.",
+                    header.name
+                ));
+            }
+        }
+        if source.body.len() > MAX_REQUEST_BODY {
+            return Err(format!(
+                "The body of \"{name}\" is larger than {} KB.",
+                MAX_REQUEST_BODY / 1024
+            ));
+        }
+        if !(1..=MAX_TIMEOUT).contains(&source.timeout_seconds) {
+            return Err(format!(
+                "The timeout of \"{name}\" must be 1 to {MAX_TIMEOUT} seconds."
+            ));
+        }
+        if !(MIN_REFRESH..=MAX_REFRESH).contains(&source.refresh_seconds) {
+            return Err(format!(
+                "\"{name}\" must refresh every {MIN_REFRESH} seconds to 24 hours."
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -337,6 +510,8 @@ pub struct SystemInfo {
     pub layouts: BTreeMap<String, Layout>,
     /// Shapes hash of the last bake per display format.
     pub baked_hashes: BTreeMap<String, u64>,
+    /// Requests that Web data elements show. Shared by every display size.
+    pub web_sources: Vec<WebSource>,
 }
 
 impl Default for SystemInfo {
@@ -347,6 +522,7 @@ impl Default for SystemInfo {
             sensor_source: crate::sensors::DEFAULT_SOURCE.into(),
             layouts: BTreeMap::new(),
             baked_hashes: BTreeMap::new(),
+            web_sources: Vec::new(),
         }
     }
 }
@@ -417,14 +593,20 @@ impl TextElement {
     fn sanitize(&mut self, display: (u32, u32)) {
         self.rect.sanitize(display);
         clamp_text_size(&mut self.style.size);
-        if let TextKind::Sensor {
-            decimals, title, ..
-        } = &mut self.kind
-        {
-            *decimals = (*decimals).min(MAX_DECIMALS);
-            if let Some(title) = title {
-                clamp_text_size(&mut title.size);
+        match &mut self.kind {
+            TextKind::Sensor {
+                decimals, title, ..
+            } => {
+                *decimals = (*decimals).min(MAX_DECIMALS);
+                if let Some(title) = title {
+                    clamp_text_size(&mut title.size);
+                }
             }
+            TextKind::Web {
+                decimals: Some(decimals),
+                ..
+            } => *decimals = (*decimals).min(MAX_DECIMALS),
+            _ => {}
         }
     }
 }
@@ -495,6 +677,29 @@ impl Layout {
                         return Err(format!(
                             "A title holds at most {MAX_STATIC_CHARS} characters."
                         ));
+                    }
+                }
+                TextKind::Web {
+                    source,
+                    template,
+                    decimals,
+                    fallback,
+                } => {
+                    if source.chars().count() > MAX_SOURCE_NAME {
+                        return Err("A web data element has an invalid source.".into());
+                    }
+                    if template.chars().count() > MAX_TEMPLATE {
+                        return Err(format!(
+                            "A web data template holds at most {MAX_TEMPLATE} characters."
+                        ));
+                    }
+                    if too_long(fallback) {
+                        return Err(format!(
+                            "A fallback text holds at most {MAX_STATIC_CHARS} characters."
+                        ));
+                    }
+                    if decimals.is_some_and(|decimals| decimals > MAX_DECIMALS) {
+                        return Err("A web data element has invalid decimals.".into());
                     }
                 }
                 _ => {}
@@ -978,5 +1183,89 @@ pub(crate) mod tests {
         info.interval_seconds = 0;
         info.sanitize();
         assert_eq!(info.interval_seconds, 1);
+    }
+
+    fn web(template: &str) -> TextElement {
+        text(
+            1,
+            TextKind::Web {
+                source: "Weather".into(),
+                template: template.into(),
+                decimals: Some(1),
+                fallback: DEFAULT_FALLBACK.into(),
+            },
+        )
+    }
+
+    fn source(name: &str) -> WebSource {
+        WebSource {
+            name: name.into(),
+            url: "https://example.com/a?b=1".into(),
+            ..WebSource::default()
+        }
+    }
+
+    #[test]
+    fn settings_without_web_sources_load_empty() {
+        let info: SystemInfo = serde_json::from_str("{\"enabled\":true}").unwrap();
+        assert!(info.web_sources.is_empty());
+    }
+
+    #[test]
+    fn web_text_round_trips() {
+        let element = web("{main.temp} °C");
+        let json = serde_json::to_string(&element).unwrap();
+        assert!(json.contains("\"type\":\"web\""), "{json}");
+        let back: TextElement = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, element);
+    }
+
+    #[test]
+    fn sources_are_validated() {
+        assert_eq!(validate_sources(&[source("Weather")]), Ok(()));
+        let with = |change: fn(&mut WebSource)| {
+            let mut changed = source("Weather");
+            change(&mut changed);
+            validate_sources(&[changed])
+        };
+        assert!(with(|source| source.name = "  ".into()).is_err());
+        assert!(with(|source| source.name = "x".repeat(41)).is_err());
+        assert!(with(|source| source.url = "ftp://x".into()).is_err());
+        assert!(
+            with(|source| source.url = format!("https://{}", "a".repeat(MAX_URL - 7))).is_err()
+        );
+        assert!(
+            with(|source| {
+                source.headers = vec![
+                    Header {
+                        name: "X".into(),
+                        value: "1".into(),
+                        secret: false,
+                    };
+                    MAX_HEADERS + 1
+                ]
+            })
+            .is_err()
+        );
+        assert!(with(|source| source.body = "x".repeat(MAX_REQUEST_BODY + 1)).is_err());
+        assert!(with(|source| source.timeout_seconds = 0).is_err());
+        assert!(with(|source| source.timeout_seconds = 61).is_err());
+        assert!(with(|source| source.refresh_seconds = 4).is_err());
+        assert!(with(|source| source.refresh_seconds = 86_401).is_err());
+        assert!(validate_sources(&[source("Weather"), source("weather")]).is_err());
+        let many: Vec<_> = (0..=MAX_SOURCES)
+            .map(|index| source(&format!("Source {index}")))
+            .collect();
+        assert!(validate_sources(&many).is_err());
+    }
+
+    #[test]
+    fn web_template_limits_are_validated() {
+        let layout = |template: String| Layout {
+            texts: vec![web(&template)],
+            shapes: Vec::new(),
+        };
+        assert!(layout("x".repeat(MAX_TEMPLATE)).validate().is_ok());
+        assert!(layout("x".repeat(MAX_TEMPLATE + 1)).validate().is_err());
     }
 }

@@ -28,6 +28,8 @@ mod service;
 mod settings;
 #[cfg(any(windows, target_os = "linux"))]
 mod watchdog;
+#[cfg(any(windows, target_os = "linux"))]
+mod web;
 #[cfg(windows)]
 mod windows;
 

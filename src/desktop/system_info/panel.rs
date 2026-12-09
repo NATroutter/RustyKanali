@@ -6,23 +6,28 @@ use eframe::egui::{
     emath::Numeric, pos2, vec2,
 };
 
+use std::collections::HashMap;
+
 use super::dropdown::{self, Look};
 use super::editor::Editor;
 use super::geometry::ElementRef;
+use super::json_tree;
 use super::library::{clock_label, shape_label};
 use super::sensor_picker;
+use super::web_sources::{self, WebResponse};
 use super::widgets::{
-    CONTROL_HEIGHT, Icon, LABEL_WIDTH, caps, check, field, hint, icon_button, kind_icon, number,
-    section, segmented, slider, swatch, tag,
+    CONTROL_HEIGHT, Icon, LABEL_WIDTH, caps, check, field, field_with_button, hint, icon_button,
+    kind_icon, number, number_fill, section, segmented, slider, swatch, tag,
 };
 use crate::desktop::app::view::{ACCENT, AMBER, BORDER, GREEN, INSET, MUTED, TEXT};
 use crate::overlay::model::{
     Align, Anchor, ClockFormat, Direction, Fill, Font, Layout, MAX_ANGLE, MAX_CORNER_RADIUS,
-    MAX_LINE_THICKNESS, MAX_OUTLINE, MAX_SHAPES, MAX_STATIC_CHARS, MAX_TEXT_SIZE, MAX_TEXTS,
-    MIN_TEXT_SIZE, Rect as ElementRect, Rgb, ShapeElement, ShapeKind, Stop, TextBackground,
-    TextElement, TextKind, Title, UnitMode,
+    MAX_LINE_THICKNESS, MAX_OUTLINE, MAX_SHAPES, MAX_STATIC_CHARS, MAX_TEMPLATE, MAX_TEXT_SIZE,
+    MAX_TEXTS, MIN_TEXT_SIZE, Rect as ElementRect, Rgb, ShapeElement, ShapeKind, Stop,
+    TextBackground, TextElement, TextKind, Title, UnitMode, WebSource,
 };
-use crate::overlay::text::clock;
+use crate::overlay::text::{WebValues, clock, web_body};
+use crate::overlay::web_template::render;
 use crate::playback::media::Format;
 use crate::sensors::Sensor;
 
@@ -39,8 +44,6 @@ const CLOCK_FORMATS: [ClockFormat; 7] = [
 const GRADIENT_END: Rgb = Rgb(0xf4535b);
 /// The color of a new title.
 const TITLE_COLOR: Rgb = Rgb(0x9da4b2);
-/// Width of the number boxes in the properties panel.
-const NUMBER_WIDTH: f32 = 64.0;
 
 /// What the panel needs besides the layout.
 pub struct PanelContext<'a> {
@@ -50,6 +53,11 @@ pub struct PanelContext<'a> {
     pub sensors_error: Option<&'a str>,
     /// The LibreHardwareMonitor address. Shown on Windows only.
     pub sensor_source: &'a mut String,
+    pub web_sources: &'a [WebSource],
+    /// The editor's last request of each web source.
+    pub web_responses: &'a HashMap<String, WebResponse>,
+    /// The last good body of each web source.
+    pub web_values: &'a WebValues,
 }
 
 /// What the panel did in one frame.
@@ -62,6 +70,8 @@ pub struct PanelResponse {
     pub reset: bool,
     /// The sensor address was saved and should be read now.
     pub test_source: bool,
+    /// A web source to request now, by name.
+    pub request_source: Option<String>,
     pub error: Option<String>,
 }
 
@@ -91,7 +101,9 @@ pub fn show(
             if let Some(text) = layout.texts.iter_mut().find(|text| text.id == id) {
                 let (icon, name) = text_type(&text.kind);
                 action = title_row(ui, icon, GREEN, name, Some(("live", GREEN)));
-                body(ui, |ui| text_sections(ui, editor, text, &context, display));
+                body(ui, |ui| {
+                    text_sections(ui, editor, text, &context, display, &mut response)
+                });
             }
         }
         Some(ElementRef::Shape(id)) => {
@@ -142,6 +154,7 @@ fn text_type(kind: &TextKind) -> (Icon, &'static str) {
         TextKind::Sensor { .. } => (Icon::Sensor, "Sensor"),
         TextKind::Static { .. } => (Icon::Text, "Text"),
         TextKind::Clock { .. } => (Icon::Clock, "Clock / date"),
+        TextKind::Web { .. } => (Icon::Web, "Web data"),
     }
 }
 
@@ -252,14 +265,6 @@ fn layout_section(
         ));
     });
     section(ui, "Preview");
-    field(ui, "Values", |ui| {
-        select(
-            ui,
-            "system-info-values",
-            &mut editor.preview_live,
-            &[(true, "Live sensors"), (false, "Fixed 88 (layout check)")],
-        );
-    });
     field(ui, "Background", |ui| {
         select(
             ui,
@@ -277,17 +282,9 @@ fn layout_section(
         let draft = editor
             .source_draft
             .get_or_insert_with(|| context.sensor_source.clone());
-        let mut test = false;
-        ui.horizontal(|ui| {
-            let field = ui.add_sized(
-                [ui.available_width() - 60.0, CONTROL_HEIGHT],
-                egui::TextEdit::singleline(draft)
-                    .hint_text(crate::sensors::DEFAULT_SOURCE)
-                    .vertical_align(egui::Align::Center),
-            );
-            test = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-            test |= wide_button(ui, "Test").clicked();
-        });
+        let (field, mut test) =
+            field_with_button(ui, draft, crate::sensors::DEFAULT_SOURCE, "Test");
+        test |= field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
         if test {
             match crate::sensors::check_source(draft.trim()) {
                 Ok(()) => {
@@ -309,6 +306,20 @@ fn layout_section(
                     .color(GREEN),
             );
         }
+    }
+    section(ui, "Web sources");
+    field(ui, "Sources", |ui| {
+        ui.label(match context.web_sources.len() {
+            0 => "None yet".to_owned(),
+            1 => "1 source".to_owned(),
+            count => format!("{count} sources"),
+        });
+    });
+    if wide_button(ui, "Manage sources")
+        .on_hover_text("Add and test the web requests that Web data elements read")
+        .clicked()
+    {
+        editor.open_sources = Some(String::new());
     }
     section(ui, "Layout file");
     ui.columns(2, |columns| {
@@ -334,12 +345,158 @@ fn layout_section(
     );
 }
 
+/// The fields of a Web data element, borrowed from its kind.
+struct WebFields<'a> {
+    source: &'a mut String,
+    template: &'a mut String,
+    decimals: &'a mut Option<u8>,
+    fallback: &'a mut String,
+}
+
+fn web_sections(
+    ui: &mut Ui,
+    editor: &mut Editor,
+    fields: WebFields<'_>,
+    context: &PanelContext<'_>,
+    response: &mut PanelResponse,
+) {
+    let WebFields {
+        source,
+        template,
+        decimals,
+        fallback,
+    } = fields;
+    section(ui, "Web data");
+    let found = web_sources::find(context.web_sources, source).map(|found| found.name.clone());
+    field(ui, "Source", |ui| {
+        let width = ui.available_width();
+        let current = found.clone().unwrap_or_else(|| {
+            if source.trim().is_empty() {
+                "Choose a source".to_owned()
+            } else {
+                source.clone()
+            }
+        });
+        dropdown::dropdown(
+            ui,
+            "system-info-web-source",
+            current,
+            width,
+            dropdown::MIN_LIST_WIDTH,
+            Look::Field,
+            |ui| {
+                dropdown::list(ui, |ui| {
+                    for option in context.web_sources {
+                        let selected = found.as_deref() == Some(option.name.as_str());
+                        if dropdown::option(ui, selected, &option.name, Some(option.method.name()))
+                            && !selected
+                        {
+                            option.name.clone_into(source);
+                            if !context.web_responses.contains_key(&option.name) {
+                                response.request_source = Some(option.name.clone());
+                            }
+                        }
+                    }
+                    if dropdown::option(ui, false, "Manage sources…", None) {
+                        editor.open_sources = Some(source.clone());
+                    }
+                });
+            },
+        );
+    });
+    if found.is_none() {
+        field(ui, "", |ui| {
+            if source.trim().is_empty() {
+                hint(ui, "Choose a source, or add one in Manage sources.");
+            } else {
+                ui.label(RichText::new("Source not found").size(12.0).color(ACCENT));
+            }
+        });
+    }
+    // The template gets the whole width and grows with its text, so long
+    // templates stay readable.
+    field(ui, "Template", |ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(format!("{} / {MAX_TEMPLATE}", template.chars().count()))
+                    .size(11.5)
+                    .color(MUTED),
+            );
+        });
+    });
+    ui.add(
+        egui::TextEdit::multiline(template)
+            .char_limit(MAX_TEMPLATE)
+            .font(egui::FontId::monospace(12.5))
+            .desired_rows(5)
+            .desired_width(f32::INFINITY)
+            .margin(vec2(8.0, 6.0))
+            .hint_text(RichText::new("{main.temp} °C").color(MUTED)),
+    );
+    field(ui, "Decimals", |ui| {
+        select(
+            ui,
+            "system-info-web-decimals",
+            decimals,
+            &[
+                (None, "Auto"),
+                (Some(0), "0"),
+                (Some(1), "1"),
+                (Some(2), "2"),
+                (Some(3), "3"),
+            ],
+        );
+    });
+    field(ui, "Fallback", |ui| {
+        ui.add_sized(
+            [ui.available_width(), CONTROL_HEIGHT],
+            egui::TextEdit::singleline(fallback)
+                .char_limit(MAX_STATIC_CHARS)
+                .vertical_align(egui::Align::Center),
+        )
+        .on_hover_text("Shown while the source has no value");
+    });
+    let body = web_body(context.web_values, source);
+    field(ui, "Preview", |ui| {
+        let shown = match body {
+            Some(body) => render(template, Some(body), *decimals, fallback),
+            None => fallback.clone(),
+        };
+        ui.add(egui::Label::new(RichText::new(shown).color(TEXT)).truncate());
+    });
+    section(ui, "Fields");
+    let last = found
+        .as_ref()
+        .and_then(|name| context.web_responses.get(name));
+    match last.map(|last| &last.result) {
+        Some(Ok(fetched)) => {
+            hint(ui, "Click a value to add it to the template.");
+            if let Some(placeholder) = json_tree::show(ui, "system-info-web-fields", &fetched.body)
+                && template.chars().count() + placeholder.chars().count() <= MAX_TEMPLATE
+            {
+                template.push_str(&placeholder);
+            }
+        }
+        Some(Err(error)) => {
+            ui.label(RichText::new(error).size(12.0).color(ACCENT));
+        }
+        None if found.is_some() => {
+            hint(
+                ui,
+                "Press Send request in Manage sources to see the fields.",
+            );
+        }
+        None => {}
+    }
+}
+
 fn text_sections(
     ui: &mut Ui,
     editor: &mut Editor,
     text: &mut TextElement,
     context: &PanelContext<'_>,
     display: (u32, u32),
+    response: &mut PanelResponse,
 ) {
     match &mut text.kind {
         TextKind::Sensor {
@@ -361,9 +518,7 @@ fn text_sections(
                     );
                 });
             }
-            field(ui, "Decimals", |ui| {
-                number(ui, decimals, 0..=3, NUMBER_WIDTH)
-            });
+            field(ui, "Decimals", |ui| number_fill(ui, decimals, 0..=3, ""));
             field(ui, "Unit", |ui| {
                 select(
                     ui,
@@ -399,12 +554,7 @@ fn text_sections(
                     );
                 });
                 field(ui, "Size", |ui| {
-                    number(
-                        ui,
-                        &mut title.size,
-                        MIN_TEXT_SIZE..=MAX_TEXT_SIZE,
-                        NUMBER_WIDTH,
-                    );
+                    number_fill(ui, &mut title.size, MIN_TEXT_SIZE..=MAX_TEXT_SIZE, " px");
                 });
                 field(ui, "Color", |ui| swatch(ui, &mut title.color));
             }
@@ -456,6 +606,23 @@ fn text_sections(
                 ui.label(RichText::new(clock(*format, now)).color(MUTED));
             });
         }
+        TextKind::Web {
+            source,
+            template,
+            decimals,
+            fallback,
+        } => web_sections(
+            ui,
+            editor,
+            WebFields {
+                source,
+                template,
+                decimals,
+                fallback,
+            },
+            context,
+            response,
+        ),
     }
 
     section(ui, "Text style");
@@ -464,11 +631,11 @@ fn text_sections(
         select(ui, "system-info-font", &mut text.style.font, &options);
     });
     field(ui, "Size", |ui| {
-        number(
+        number_fill(
             ui,
             &mut text.style.size,
             MIN_TEXT_SIZE..=MAX_TEXT_SIZE,
-            NUMBER_WIDTH,
+            " px",
         );
     });
     field(ui, "Color", |ui| swatch(ui, &mut text.style.color));
@@ -654,8 +821,7 @@ fn shape_sections(ui: &mut Ui, shape: &mut ShapeElement, display: (u32, u32)) {
 
     section(ui, "Outline");
     field(ui, "Width", |ui| {
-        number(ui, &mut shape.outline.width, 0..=MAX_OUTLINE, NUMBER_WIDTH);
-        ui.label(RichText::new("px").color(MUTED));
+        number_fill(ui, &mut shape.outline.width, 0..=MAX_OUTLINE, " px");
     });
     if shape.outline.width > 0 {
         field(ui, "Color", |ui| swatch(ui, &mut shape.outline.color));

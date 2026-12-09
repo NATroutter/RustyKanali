@@ -119,6 +119,7 @@ fn overlay_config() -> OverlayConfig {
             ],
             shapes: Vec::new(),
         },
+        web_sources: Vec::new(),
     }
 }
 
@@ -139,6 +140,44 @@ fn remote_sensor_sources_are_rejected() {
     let mut bytes = Vec::new();
     Request::SetOverlay(config).write_to(&mut bytes).unwrap();
     assert!(Request::read_from(bytes.as_slice()).is_err());
+}
+
+#[test]
+fn overlay_without_web_sources_loads() {
+    let mut json = serde_json::to_value(overlay_config()).unwrap();
+    json.as_object_mut().unwrap().remove("web-sources");
+    let config: OverlayConfig = serde_json::from_value(json).unwrap();
+    assert!(config.web_sources.is_empty());
+}
+
+#[test]
+fn largest_web_sources_fit_the_pipe() {
+    use crate::overlay::model::{
+        Header, MAX_HEADERS, MAX_REQUEST_BODY, MAX_SOURCE_NAME, MAX_SOURCES, MAX_URL, Method,
+        WebSource,
+    };
+    let mut config = overlay_config();
+    config.web_sources = (0..MAX_SOURCES)
+        .map(|index| WebSource {
+            name: format!("{index:0>width$}", width = MAX_SOURCE_NAME),
+            method: Method::Post,
+            url: format!("https://{}", "a".repeat(MAX_URL - 8)),
+            headers: vec![
+                Header {
+                    name: "X-Key".into(),
+                    value: "v".repeat(256),
+                    secret: true,
+                };
+                MAX_HEADERS
+            ],
+            body: "b".repeat(MAX_REQUEST_BODY),
+            ..WebSource::default()
+        })
+        .collect();
+    match round_trip_request(&Request::SetOverlay(config.clone())) {
+        Request::SetOverlay(decoded) => assert_eq!(decoded, config),
+        other => panic!("decoded {}", other.name()),
+    }
 }
 
 #[test]

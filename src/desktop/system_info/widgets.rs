@@ -110,6 +110,82 @@ pub fn check(ui: &mut Ui, on: &mut bool, label: &str, size: f32) -> Response {
     response
 }
 
+/// A text field with a button joined to its right end, drawn as one
+/// control. Returns the field's response and whether the button was
+/// clicked.
+pub fn field_with_button(
+    ui: &mut Ui,
+    text: &mut String,
+    hint: &str,
+    button: &str,
+) -> (Response, bool) {
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), CONTROL_HEIGHT), Sense::hover());
+    let font = FontId::proportional(13.0);
+    let label = ui.painter().layout_no_wrap(button.to_owned(), font, TEXT);
+    let button_rect = Rect::from_min_max(
+        pos2(rect.right() - label.size().x - 28.0, rect.top()),
+        rect.max,
+    );
+    // The frame goes under the text, so it is reserved before the field.
+    let frame = ui.painter().add(Shape::Noop);
+    let clicked = ui
+        .interact(
+            button_rect,
+            ui.id().with(("joined-button", button)),
+            Sense::click(),
+        )
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let field = ui.put(
+        Rect::from_min_max(rect.min, pos2(button_rect.left(), rect.bottom())),
+        egui::TextEdit::singleline(text)
+            .frame(false)
+            .hint_text(RichText::new(hint).color(MUTED))
+            .margin(vec2(10.0, 0.0))
+            .vertical_align(egui::Align::Center),
+    );
+    let active = field.has_focus() || field.hovered();
+    let border = if active {
+        ACCENT.gamma_multiply(0.7)
+    } else {
+        BORDER
+    };
+    let painter = ui.painter();
+    painter.set(
+        frame,
+        egui::epaint::RectShape::new(
+            rect,
+            6,
+            INSET,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        ),
+    );
+    if clicked.hovered() {
+        let inner = button_rect.shrink(1.0);
+        painter.rect_filled(
+            inner,
+            egui::CornerRadius {
+                nw: 0,
+                sw: 0,
+                ne: 5,
+                se: 5,
+            },
+            HOVER,
+        );
+    }
+    painter.line_segment(
+        [
+            pos2(button_rect.left(), rect.top() + 1.0),
+            pos2(button_rect.left(), rect.bottom() - 1.0),
+        ],
+        Stroke::new(1.0_f32, border),
+    );
+    let at = button_rect.center() - label.size() / 2.0;
+    painter.galley(at, label, TEXT);
+    (field, clicked.clicked())
+}
+
 /// A rounded box with the editor's surface color.
 pub fn card<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
     Frame::new()
@@ -143,10 +219,25 @@ pub fn caps(text: &str) -> RichText {
         .extra_letter_spacing(0.7)
 }
 
-/// A section label in the properties panel.
+/// A section label in a form. Every section but the first one of its
+/// column gets a divider line above it, so the sections read as groups.
 pub fn section(ui: &mut Ui, text: &str) {
-    ui.add_space(6.0);
-    ui.label(caps(text));
+    if ui.min_rect().height() > 0.5 {
+        ui.add_space(8.0);
+        let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+        ui.painter().rect_filled(line, 0, BORDER);
+        ui.add_space(6.0);
+    } else {
+        ui.add_space(2.0);
+    }
+    ui.label(
+        RichText::new(text.to_uppercase())
+            .size(10.5)
+            .strong()
+            .color(TEXT.gamma_multiply(0.62))
+            .extra_letter_spacing(0.8),
+    );
+    ui.add_space(2.0);
 }
 
 /// A small tinted tag, such as "live" or "baked".
@@ -196,6 +287,20 @@ pub fn number<N: Numeric>(
     )
 }
 
+/// A number box that fills the rest of the row, with a unit such as
+/// " px" after the number.
+pub fn number_fill<N: Numeric>(
+    ui: &mut Ui,
+    value: &mut N,
+    range: std::ops::RangeInclusive<N>,
+    suffix: &str,
+) -> Response {
+    ui.add_sized(
+        [ui.available_width(), CONTROL_HEIGHT],
+        DragValue::new(value).range(range).speed(1.0).suffix(suffix),
+    )
+}
+
 /// A color button for a 0xRRGGBB color.
 pub fn swatch(ui: &mut Ui, rgb: &mut Rgb) -> Response {
     super::color_picker::button(ui, rgb, true)
@@ -226,11 +331,11 @@ pub fn slider<N: Numeric>(
     response
 }
 
-/// Buttons side by side, one of them chosen. Returns whether the choice
-/// changed.
+/// Buttons side by side that fill the row, one of them chosen. Returns
+/// whether the choice changed.
 pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
     let font = FontId::proportional(12.5);
-    let widths: Vec<f32> = options
+    let widest = options
         .iter()
         .map(|(_, label)| {
             ui.painter()
@@ -239,7 +344,10 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
                 .x
                 + 20.0
         })
-        .collect();
+        .fold(0.0_f32, f32::max);
+    let count = options.len().max(1) as f32;
+    let each = (ui.available_width() / count).max(widest).floor();
+    let widths = vec![each; options.len()];
     let total: f32 = widths.iter().sum();
     let (rect, _) = ui.allocate_exact_size(vec2(total, CONTROL_HEIGHT), Sense::hover());
     let painter = ui.painter();
@@ -290,6 +398,7 @@ pub enum Icon {
     Sensor,
     Text,
     Clock,
+    Web,
     Rectangle,
     Ellipse,
     Line,
@@ -330,6 +439,15 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Clock => {
             painter.circle_stroke(at(12.0, 12.0), 8.5 * scale, stroke);
             line(&[(12.0, 7.0), (12.0, 12.0), (15.0, 14.0)]);
+        }
+        Icon::Web => {
+            painter.circle_stroke(at(12.0, 12.0), 8.5 * scale, stroke);
+            painter.add(Shape::ellipse_stroke(
+                at(12.0, 12.0),
+                vec2(3.8, 8.5) * scale,
+                stroke,
+            ));
+            line(&[(3.5, 12.0), (20.5, 12.0)]);
         }
         Icon::Rectangle => {
             painter.rect_stroke(

@@ -1,7 +1,9 @@
 use std::fs;
 use std::path::PathBuf;
 
-use super::{SETTINGS_FILE, Settings, load, update};
+use super::{
+    FFMPEG, SETTINGS_FILE, Settings, backup_bytes_at, load, parse_backup, restore_at, update,
+};
 
 fn scratch_folder(name: &str) -> PathBuf {
     let folder = std::env::temp_dir().join(format!(
@@ -141,6 +143,7 @@ fn overlay_file_round_trips() {
             texts: vec![sensor(1, "cpu.load")],
             shapes: Vec::new(),
         },
+        web_sources: Vec::new(),
     };
     super::set_overlay_at(&folder, &config).unwrap();
     assert_eq!(super::overlay_at(&folder).unwrap(), Some(config));
@@ -163,6 +166,113 @@ fn old_settings_file_without_system_info_still_loads() {
     assert!(settings.system_info.enabled);
     assert!(!settings.update_checks);
     fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn a_restore_keeps_this_pcs_display_and_service_choice() {
+    let folder = scratch_folder("restore-keep");
+    update(&folder, |settings| {
+        settings.preferred_display = Some("here".into());
+        settings.service_playback = true;
+    })
+    .unwrap();
+    let backup = br#"{"preferred-display":"there","service-playback":false,"update-checks":false}"#;
+    restore_at(&folder, parse_backup(backup).unwrap()).unwrap();
+    let settings = load(&folder).unwrap();
+    assert_eq!(settings.preferred_display.as_deref(), Some("here"));
+    assert!(settings.service_playback);
+    assert!(!settings.update_checks, "other values come from the backup");
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn a_missing_ffmpeg_in_the_backup_keeps_this_pcs_ffmpeg() {
+    let folder = scratch_folder("restore-ffmpeg-missing");
+    let missing = folder.join("nowhere").join(FFMPEG);
+    let backup = serde_json::json!({
+        "automatic-ffmpeg": false,
+        "ffmpeg-path": missing,
+    });
+    let bytes = serde_json::to_vec(&backup).unwrap();
+    restore_at(&folder, parse_backup(&bytes).unwrap()).unwrap();
+    let settings = load(&folder).unwrap();
+    assert!(settings.automatic_ffmpeg);
+    assert_eq!(settings.ffmpeg_path, None);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn an_existing_ffmpeg_in_the_backup_is_used() {
+    let folder = scratch_folder("restore-ffmpeg-found");
+    let executable = folder.join("bin").join(FFMPEG);
+    fs::create_dir_all(executable.parent().unwrap()).unwrap();
+    fs::write(&executable, b"").unwrap();
+    let backup = serde_json::json!({
+        "automatic-ffmpeg": false,
+        "ffmpeg-path": executable,
+    });
+    let bytes = serde_json::to_vec(&backup).unwrap();
+    restore_at(&folder, parse_backup(&bytes).unwrap()).unwrap();
+    let settings = load(&folder).unwrap();
+    assert!(!settings.automatic_ffmpeg);
+    assert_eq!(settings.ffmpeg_path, Some(executable));
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn a_working_manual_ffmpeg_here_is_kept_over_an_automatic_backup() {
+    let folder = scratch_folder("restore-ffmpeg-local");
+    let executable = folder.join("bin").join(FFMPEG);
+    fs::create_dir_all(executable.parent().unwrap()).unwrap();
+    fs::write(&executable, b"").unwrap();
+    update(&folder, |settings| {
+        settings.automatic_ffmpeg = false;
+        settings.ffmpeg_path = Some(executable.clone());
+    })
+    .unwrap();
+    restore_at(
+        &folder,
+        parse_backup(br#"{"automatic-ffmpeg":true,"ffmpeg-path":null}"#).unwrap(),
+    )
+    .unwrap();
+    let settings = load(&folder).unwrap();
+    assert!(!settings.automatic_ffmpeg);
+    assert_eq!(settings.ffmpeg_path, Some(executable));
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn a_restore_keeps_this_pcs_baked_shapes() {
+    let folder = scratch_folder("restore-baked");
+    update(&folder, |settings| {
+        settings
+            .system_info
+            .baked_hashes
+            .insert("panorama".into(), 1);
+    })
+    .unwrap();
+    let backup = br#"{"system-info":{"baked-hashes":{"panorama":2}}}"#;
+    restore_at(&folder, parse_backup(backup).unwrap()).unwrap();
+    let settings = load(&folder).unwrap();
+    assert_eq!(
+        settings.system_info.baked_hashes.get("panorama"),
+        Some(&1),
+        "the record describes this PC's display"
+    );
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn damaged_backup_settings_are_refused() {
+    assert!(parse_backup(b"{not json").is_err());
+}
+
+#[test]
+fn backup_bytes_of_a_fresh_folder_are_the_defaults() {
+    let folder = scratch_folder("backup-fresh");
+    let bytes = backup_bytes_at(&folder).unwrap();
+    let parsed: Settings = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(parsed, Settings::default());
 }
 
 #[test]
