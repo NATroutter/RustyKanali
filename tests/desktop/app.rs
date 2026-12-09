@@ -17,6 +17,28 @@ fn status(product_id: &str, brightness: u8) -> DisplayStatus {
 }
 
 #[test]
+fn the_topbar_names_one_playback_state() {
+    use ServiceState::*;
+    let cases = [
+        (Running, false, "Service running"),
+        (Starting, false, "Service starting"),
+        (Stopping, false, "Service stopping"),
+        (Unavailable, false, "Service unavailable"),
+        (Stopped, true, "Standalone"),
+        (Stopped, false, "Service stopped"),
+        (Absent, true, "Standalone"),
+        (Absent, false, "Standalone"),
+    ];
+    for (state, standalone, expected) in cases {
+        assert_eq!(
+            view::topbar_service(state, standalone),
+            expected,
+            "{state:?} standalone {standalone}"
+        );
+    }
+}
+
+#[test]
 fn about_opens_from_the_bottom_of_the_sidebar_and_links_to_github() {
     let ctx = egui::Context::default();
     let mut desktop = Desktop::with_context(&ctx);
@@ -108,62 +130,151 @@ fn closing_the_desktop_exits_playback_children() {
     assert!(events.spawn_owned(&mut command).is_err());
 }
 
-#[test]
-fn settings_page_renders_with_the_embedded_logo_and_native_widgets() {
-    let ctx = egui::Context::default();
-    let mut desktop = Desktop::with_context(&ctx);
-    assert!(desktop.logo.is_some());
-    desktop.page = Page::Settings;
-    desktop.service = ServiceState::Absent;
+/// The texts the Settings page draws in one frame of `size`, with their
+/// positions.
+fn settings_texts(
+    ctx: &egui::Context,
+    desktop: &mut Desktop,
+    size: egui::Vec2,
+    events: Vec<egui::Event>,
+) -> Vec<(String, egui::Pos2)> {
     let output = ctx.run(
         egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                vec2(870.0, 1000.0),
-            )),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
             ..Default::default()
         },
         |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| desktop.settings_page(ui));
         },
     );
-    let text_pos = |label| {
-        output
-            .shapes
-            .iter()
-            .find_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos),
-                _ => None,
-            })
-            .unwrap()
-    };
+    output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.pos)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn text_at(texts: &[(String, egui::Pos2)], label: &str) -> Option<egui::Pos2> {
+    texts
+        .iter()
+        .find(|(text, _)| text == label)
+        .map(|(_, pos)| *pos)
+}
+
+fn settings_desktop(ctx: &egui::Context) -> Desktop {
+    let mut desktop = Desktop::with_context(ctx);
+    desktop.page = Page::Settings;
+    desktop.service = ServiceState::Absent;
+    desktop
+}
+
+#[test]
+fn settings_opens_on_the_display_tab() {
+    let ctx = egui::Context::default();
+    let mut desktop = settings_desktop(&ctx);
+    assert!(desktop.logo.is_some());
+    assert_eq!(desktop.settings_tab, SettingsTab::Display);
+    let texts = settings_texts(&ctx, &mut desktop, vec2(900.0, 800.0), Vec::new());
+    for label in ["Display", "Playback", "App", "Displays"] {
+        assert!(text_at(&texts, label).is_some(), "{label}");
+    }
+    assert!(text_at(&texts, "FFmpeg").is_none());
+    assert!(text_at(&texts, "Backup and restore").is_none());
+}
+
+#[test]
+fn the_playback_tab_holds_the_service_and_ffmpeg() {
+    let ctx = egui::Context::default();
+    let mut desktop = settings_desktop(&ctx);
+    desktop.settings_tab = SettingsTab::Playback;
+    let texts = settings_texts(&ctx, &mut desktop, vec2(900.0, 800.0), Vec::new());
+    let at = |label| text_at(&texts, label).unwrap_or_else(|| panic!("{label} missing"));
     let (service, install) = if cfg!(windows) {
-        ("Windows service", "Install service")
+        ("Background service", "Install service")
     } else {
         ("System service", "Enable service")
     };
-    assert!(text_pos("Display devices").y < text_pos("General").y);
-    assert!(text_pos("General").y < text_pos("Automatic update checks").y);
-    #[cfg(windows)]
-    {
-        assert!(text_pos("General").y < text_pos("App shortcut").y);
-        assert!(text_pos("App shortcut").y < text_pos("Automatic update checks").y);
-        assert!(text_pos("Create shortcut…").x > text_pos("App shortcut").x);
-        assert!(text_pos("Start service with Windows").y < text_pos("FFmpeg").y);
-    }
+    assert!(at(service).y < at("Service").y);
     assert!(
-        text_pos("Automatic update checks").y < text_pos("Keep running in the tray when closed").y
+        text_at(
+            &texts,
+            "Keeps the display playing when this window is closed"
+        )
+        .is_some()
     );
-    assert!(text_pos("Keep running in the tray when closed").y < text_pos("Backup and restore").y);
-    assert!(text_pos("Backup and restore").y < text_pos("Back up everything").y);
-    assert!(text_pos("Back up everything").y < text_pos("Restore from backup").y);
-    assert!(text_pos("Create backup…").x > text_pos("Back up everything").x);
-    assert!(text_pos("Restore…").x > text_pos("Restore from backup").x);
-    assert!(text_pos("Restore from backup").y < text_pos(service).y);
-    assert!(text_pos(service).y < text_pos(install).y);
-    assert!(text_pos(install).y < text_pos("FFmpeg").y);
-    assert!(text_pos(install).x > text_pos("Installation").x);
-    assert!(text_pos("Check now").x > text_pos("Automatic update checks").x);
+    assert!(at(install).x > at("Installation").x);
+    assert!(at(service).y < at("FFmpeg").y);
+    assert!(at("FFmpeg").y < at("Find FFmpeg automatically").y);
+    #[cfg(windows)]
+    assert!(at("Start with Windows").y < at("FFmpeg").y);
+    assert!(text_at(&texts, "General").is_none());
+}
+
+#[test]
+fn the_app_tab_holds_general_and_backup() {
+    let ctx = egui::Context::default();
+    let mut desktop = settings_desktop(&ctx);
+    desktop.settings_tab = SettingsTab::App;
+    let texts = settings_texts(&ctx, &mut desktop, vec2(1500.0, 900.0), Vec::new());
+    let at = |label| text_at(&texts, label).unwrap_or_else(|| panic!("{label} missing"));
+    let order = [
+        "General",
+        "Check for updates",
+        "Keep running in the tray",
+        "Backup and restore",
+        "Back up everything",
+        "Restore from backup",
+    ];
+    for pair in order.windows(2) {
+        assert!(
+            at(pair[0]).y < at(pair[1]).y,
+            "{} above {}",
+            pair[0],
+            pair[1]
+        );
+    }
+    assert!(at("Check now").x > at("Check for updates").x);
+    let create = at("Create backup…").x;
+    let title = at("Back up everything").x;
+    assert!(create > title);
+    assert!(create - title <= 760.0, "rows stay at most 760 wide");
+    #[cfg(windows)]
+    assert!(at("Create shortcut…").x > at("App shortcut").x);
+    assert!(text_at(&texts, "FFmpeg").is_none());
+}
+
+#[test]
+fn clicking_a_tab_opens_it() {
+    let ctx = egui::Context::default();
+    let mut desktop = settings_desktop(&ctx);
+    let size = vec2(900.0, 800.0);
+    let texts = settings_texts(&ctx, &mut desktop, size, Vec::new());
+    let tab = text_at(&texts, "App").unwrap() + vec2(4.0, 6.0);
+    for pressed in [true, false] {
+        settings_texts(
+            &ctx,
+            &mut desktop,
+            size,
+            vec![
+                egui::Event::PointerMoved(tab),
+                egui::Event::PointerButton {
+                    pos: tab,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    assert_eq!(desktop.settings_tab, SettingsTab::App);
+}
+
+#[test]
+fn service_actions_follow_the_state() {
     assert_eq!(ServiceState::Absent.action(), Some(true));
     assert_eq!(ServiceState::Running.action(), Some(false));
     assert_eq!(ServiceState::Stopping.action(), None);
@@ -213,7 +324,7 @@ fn settings_switch_only_handles_pointer_clicks_on_the_control() {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    settings_row(ui, "Automatic detection", |ui| {
+                    setting(ui, "Automatic detection", None, |ui| {
                         activated = toggle_switch(ui, "Automatic detection", false, true);
                     });
                 });
@@ -436,19 +547,11 @@ fn service_controls_follow_installation_and_running_state() {
     assert!(!disabled(&absent, install, Role::Button));
     assert!(disabled(&absent, "Start service", Role::Button));
     #[cfg(windows)]
-    assert!(disabled(
-        &absent,
-        "Start service with Windows",
-        Role::CheckBox
-    ));
+    assert!(disabled(&absent, "Start with Windows", Role::CheckBox));
     let stopped = render(ServiceState::Stopped, true);
     assert!(!disabled(&stopped, "Start service", Role::Button));
     #[cfg(windows)]
-    assert!(!disabled(
-        &stopped,
-        "Start service with Windows",
-        Role::CheckBox
-    ));
+    assert!(!disabled(&stopped, "Start with Windows", Role::CheckBox));
     let running = render(ServiceState::Running, true);
     assert!(!disabled(&running, "Stop service", Role::Button));
     assert!(!disabled(&running, uninstall, Role::Button));
@@ -933,7 +1036,7 @@ fn processing_progress_is_at_the_bottom_of_the_display_card() {
             .expect("expected status text")
     };
     let playback = text_position(&output, "Processing media");
-    let service = text_position(&output, "Service · Running");
+    let service = text_position(&output, "Service running");
     assert!(playback.x > 186.0 && service.x > 550.0);
     assert!((playback.y - service.y).abs() < 1.0 && service.y < 54.0);
     let display_card = |output: &egui::FullOutput| {
@@ -1006,7 +1109,7 @@ fn processing_progress_is_at_the_bottom_of_the_display_card() {
     assert!((split_display.bottom() - display.bottom()).abs() < 1.0);
     let label = text_position(&split, "Applying media…");
     assert!(split_display.contains(label) && label.y < progress(&split, split_display).top());
-    assert!(text_position(&split, "Service · Standalone").x > 550.0);
+    assert!(text_position(&split, "Standalone").x > 550.0);
 }
 
 #[test]
@@ -1014,6 +1117,8 @@ fn vertical_scrollbar_stays_at_the_edge_of_the_content_pane() {
     let ctx = egui::Context::default();
     let mut desktop = Desktop::with_context(&ctx);
     desktop.page = Page::Settings;
+    // The tallest tab, so a short window must scroll.
+    desktop.settings_tab = SettingsTab::Playback;
     desktop.devices = Ok(models(&["1021", "1011"]));
     ctx.style_mut(|style| style.animation_time = 0.0);
 

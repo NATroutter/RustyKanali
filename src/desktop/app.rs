@@ -24,6 +24,8 @@ use crate::service::{self, ServiceChange, State};
 use crate::settings;
 
 use super::process_job::ProcessJob;
+use super::settings_ui::{self, SettingsTab, card_heading, setting};
+use super::system_info::dropdown;
 use super::system_info::editor::Editor;
 use super::system_info::web_sources::WebResponse;
 use super::tasks::{self, Choice, Event, Events, Work};
@@ -39,7 +41,7 @@ pub(super) mod view;
 #[cfg(windows)]
 use view::primary;
 use view::{
-    ACCENT, AMBER, BORDER, CarouselMotion, GREEN, INSET, MUTED, RecentTile, SURFACE,
+    ACCENT, AMBER, BORDER, CarouselMotion, GREEN, INSET, MUTED, RecentTile, SURFACE, TEXT,
     load_thumbnail, show_progress, status_dot, toggle_switch,
 };
 
@@ -73,17 +75,6 @@ enum ServiceState {
 }
 
 impl ServiceState {
-    fn message(self) -> &'static str {
-        match self {
-            Self::Absent => "Standalone",
-            Self::Starting => "Starting",
-            Self::Stopping => "Stopping",
-            Self::Running => "Running",
-            Self::Stopped => "Stopped",
-            Self::Unavailable => "Unavailable",
-        }
-    }
-
     fn action(self) -> Option<bool> {
         match self {
             Self::Absent => Some(true),
@@ -183,6 +174,14 @@ pub struct Desktop {
     backup_busy: bool,
     /// A backup chosen for restore, waiting for the user to confirm.
     restore_confirm: Option<(PathBuf, backup::Manifest)>,
+    /// A Recent tile to remove, waiting for the user to confirm.
+    remove_recent: Option<Layout<Recent>>,
+    /// The open part of the Settings page.
+    settings_tab: SettingsTab,
+    /// Displays whose details are open in Settings, by list index.
+    display_details_open: HashSet<usize>,
+    /// Whether the last FFmpeg test passed. `None` before a test.
+    ffmpeg_status: Option<bool>,
     update_checks: bool,
     update_busy: bool,
     next_update: Instant,
@@ -324,6 +323,10 @@ impl Desktop {
             shortcut_busy: false,
             backup_busy: false,
             restore_confirm: None,
+            remove_recent: None,
+            settings_tab: SettingsTab::default(),
+            display_details_open: HashSet::new(),
+            ffmpeg_status: None,
             update_checks: settings::update_checks().unwrap_or(true),
             update_busy: false,
             next_update: Instant::now(),
@@ -997,6 +1000,7 @@ impl Desktop {
             }
             Event::FfmpegCheck(result) => {
                 self.encoder_job = None;
+                self.ffmpeg_status = Some(result.is_ok());
                 self.toasts
                     .result(result, "FFmpeg is ready. libx264 is available.");
             }
@@ -1332,88 +1336,159 @@ impl Desktop {
 
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         heading(ui, "Settings");
-        ui.add_space(12.0);
-        card(ui, |ui| self.device_card(ui));
-        card(ui, |ui| self.general_card(ui));
-        card(ui, |ui| self.backup_card(ui));
-        card(ui, |ui| self.service_card(ui));
-        card(ui, |ui| self.ffmpeg_card(ui));
+        ui.add_space(8.0);
+        ui.vertical(|ui| {
+            ui.set_max_width(settings_ui::MAX_WIDTH);
+            settings_ui::tabs(ui, &mut self.settings_tab);
+            match self.settings_tab {
+                SettingsTab::Display => settings_ui::card(ui, |ui| self.device_card(ui)),
+                SettingsTab::Playback => {
+                    settings_ui::card(ui, |ui| self.service_card(ui));
+                    settings_ui::card(ui, |ui| self.ffmpeg_card(ui));
+                }
+                SettingsTab::App => {
+                    settings_ui::card(ui, |ui| self.general_card(ui));
+                    settings_ui::card(ui, |ui| self.backup_card(ui));
+                }
+            }
+        });
     }
 
     fn service_card(&mut self, ui: &mut egui::Ui) {
         // The Linux package installs the unit. Enabling it starts the service
         // now and at every boot.
         let (heading, install, uninstall) = if cfg!(windows) {
-            ("Windows service", "Install service", "Uninstall service")
+            ("Background service", "Install service", "Uninstall service")
         } else {
             ("System service", "Enable service", "Disable service")
         };
-        section(ui, heading);
+        let chip = match self.service {
+            ServiceState::Running => ("Running", GREEN),
+            ServiceState::Stopped => ("Stopped", AMBER),
+            ServiceState::Starting => ("Starting", AMBER),
+            ServiceState::Stopping => ("Stopping", AMBER),
+            ServiceState::Absent => ("Not installed", MUTED),
+            ServiceState::Unavailable => ("Unavailable", AMBER),
+        };
+        card_heading(ui, heading, Some(chip), |_| {});
         let idle = !self.service_busy && !self.work_busy;
-        settings_row(ui, "Installation", |ui| {
-            let action = self.service.action();
-            let title = match (self.service_busy, action) {
-                (true, _) => "Working…",
-                (_, Some(true)) => install,
-                (_, Some(false)) => uninstall,
-                _ => "Manage service",
-            };
-            // Only the installed copy can become the service.
-            let blocked = action == Some(true) && !self.installed_copy;
-            if ui
-                .add_enabled(
-                    action.is_some() && idle && !blocked,
-                    egui::Button::new(title),
-                )
-                .on_disabled_hover_text(if blocked { service::NOT_INSTALLED } else { "" })
-                .clicked()
-                && let Some(install) = action
-            {
-                self.change_service(if install {
-                    ServiceChange::Install
-                } else {
-                    ServiceChange::Uninstall
-                });
-            }
-        });
-        ui.separator();
-        settings_row(ui, "Service control", |ui| {
-            let (title, change) =
-                if matches!(self.service, ServiceState::Running | ServiceState::Stopping) {
-                    ("Stop service", ServiceChange::Stop)
-                } else {
-                    ("Start service", ServiceChange::Start)
-                };
-            let enabled =
-                idle && matches!(self.service, ServiceState::Running | ServiceState::Stopped);
-            if ui.add_enabled(enabled, egui::Button::new(title)).clicked() {
-                self.change_service(change);
-            }
-        });
+        setting(
+            ui,
+            "Service",
+            Some("Keeps the display playing when this window is closed"),
+            |ui| {
+                let (title, change) =
+                    if matches!(self.service, ServiceState::Running | ServiceState::Stopping) {
+                        ("Stop service", ServiceChange::Stop)
+                    } else {
+                        ("Start service", ServiceChange::Start)
+                    };
+                let enabled =
+                    idle && matches!(self.service, ServiceState::Running | ServiceState::Stopped);
+                if settings_ui::button(ui, title, enabled).clicked() {
+                    self.change_service(change);
+                }
+            },
+        );
         // On Linux an enabled service always starts at boot.
         #[cfg(windows)]
         {
-            ui.separator();
-            let label = "Start service with Windows";
-            settings_row(ui, label, |ui| {
-                let on = self.service.installed() && self.service_autostart == Some(true);
-                let enabled = idle && self.service.installed() && self.service_autostart.is_some();
-                if toggle_switch(ui, label, on, enabled) {
-                    self.change_service(ServiceChange::Startup(!on));
-                }
-            });
+            let label = "Start with Windows";
+            setting(
+                ui,
+                label,
+                Some("Starts the service when Windows starts"),
+                |ui| {
+                    let on = self.service.installed() && self.service_autostart == Some(true);
+                    let enabled =
+                        idle && self.service.installed() && self.service_autostart.is_some();
+                    if toggle_switch(ui, label, on, enabled) {
+                        self.change_service(ServiceChange::Startup(!on));
+                    }
+                },
+            );
         }
+        setting(
+            ui,
+            "Installation",
+            Some("Installs the service for this PC"),
+            |ui| {
+                let action = self.service.action();
+                let title = match (self.service_busy, action) {
+                    (true, _) => "Working…",
+                    (_, Some(true)) => install,
+                    (_, Some(false)) => uninstall,
+                    _ => "Manage service",
+                };
+                // Only the installed copy can become the service.
+                let blocked = action == Some(true) && !self.installed_copy;
+                if settings_ui::button(ui, title, action.is_some() && idle && !blocked)
+                    .on_disabled_hover_text(if blocked { service::NOT_INSTALLED } else { "" })
+                    .clicked()
+                    && let Some(install) = action
+                {
+                    self.change_service(if install {
+                        ServiceChange::Install
+                    } else {
+                        ServiceChange::Uninstall
+                    });
+                }
+            },
+        );
     }
 
     fn general_card(&mut self, ui: &mut egui::Ui) {
-        section(ui, "General");
+        card_heading(ui, "General", None, |_| {});
+        let label = "Check for updates";
+        setting(
+            ui,
+            label,
+            Some("Looks for a new RustyKanali release on GitHub"),
+            |ui| {
+                if toggle_switch(ui, label, self.update_checks, true) {
+                    let enabled = !self.update_checks;
+                    match settings::set_update_checks(enabled) {
+                        Ok(()) => {
+                            self.update_checks = enabled;
+                            self.update_available = None;
+                            self.next_update = Instant::now();
+                        }
+                        Err(error) => self.toasts.push(Level::Error, error.to_string()),
+                    }
+                }
+                let title = if self.update_busy {
+                    "Checking…"
+                } else {
+                    "Check now"
+                };
+                if settings_ui::button(ui, title, !self.update_busy).clicked() {
+                    self.start_update_check(true);
+                }
+            },
+        );
+        let label = "Keep running in the tray";
+        setting(
+            ui,
+            label,
+            Some("Closing the window hides it to the tray"),
+            |ui| {
+                if toggle_switch(ui, label, self.close_to_tray, true) {
+                    let enabled = !self.close_to_tray;
+                    match settings::set_close_to_tray(enabled) {
+                        Ok(()) => self.close_to_tray = enabled,
+                        Err(error) => self.toasts.push(Level::Error, error.to_string()),
+                    }
+                }
+            },
+        );
         // The Linux package adds the app to the desktop's application menu.
         #[cfg(windows)]
-        {
-            settings_row(ui, "App shortcut", |ui| {
-                if ui
-                    .add_enabled(!self.shortcut_busy, egui::Button::new("Create shortcut…"))
-                    .clicked()
+        setting(
+            ui,
+            "App shortcut",
+            Some("Adds a shortcut to the folder you choose"),
+            |ui| {
+                if settings_ui::button(ui, "Create shortcut…", !self.shortcut_busy).clicked()
                     && let Some(directory) = rfd::FileDialog::new()
                         .set_title("Choose where to create the RustyKanali shortcut")
                         .pick_folder()
@@ -1423,92 +1498,65 @@ impl Desktop {
                         events.send(Event::ShortcutDone(tasks::create_shortcut(directory)));
                     });
                 }
-            });
-            ui.separator();
-        }
-        let label = "Automatic update checks";
-        settings_row(ui, label, |ui| {
-            if toggle_switch(ui, label, self.update_checks, true) {
-                let enabled = !self.update_checks;
-                match settings::set_update_checks(enabled) {
-                    Ok(()) => {
-                        self.update_checks = enabled;
-                        self.update_available = None;
-                        self.next_update = Instant::now();
-                    }
-                    Err(error) => self.toasts.push(Level::Error, error.to_string()),
-                }
-            }
-            let title = if self.update_busy {
-                "Checking…"
-            } else {
-                "Check now"
-            };
-            if ui
-                .add_enabled(!self.update_busy, egui::Button::new(title))
-                .clicked()
-            {
-                self.start_update_check(true);
-            }
-        });
-        ui.separator();
-        let label = "Keep running in the tray when closed";
-        settings_row(ui, label, |ui| {
-            if toggle_switch(ui, label, self.close_to_tray, true) {
-                let enabled = !self.close_to_tray;
-                match settings::set_close_to_tray(enabled) {
-                    Ok(()) => self.close_to_tray = enabled,
-                    Err(error) => self.toasts.push(Level::Error, error.to_string()),
-                }
-            }
-        });
+            },
+        );
     }
 
     fn backup_card(&mut self, ui: &mut egui::Ui) {
-        section(ui, "Backup and restore");
+        card_heading(ui, "Backup and restore", None, |_| {});
         let idle = !self.backup_busy && !self.work_busy;
         let (create, restore) = if self.backup_busy {
             ("Working…", "Working…")
         } else {
             ("Create backup…", "Restore…")
         };
-        settings_row(ui, "Back up everything", |ui| {
-            if ui.add_enabled(idle, egui::Button::new(create)).clicked()
-                && let Some(target) = rfd::FileDialog::new()
-                    .set_title("Save a RustyKanali backup")
-                    .set_file_name(backup::file_name(chrono::Local::now().date_naive()))
-                    .add_filter("Backup", &["zip"])
-                    .save_file()
-            {
-                let target = backup::with_zip_extension(target);
-                // What the display plays now, so a restore can play it again.
-                let playing: Vec<u128> = self
-                    .active
-                    .as_ref()
-                    .map(|layout| layout.items().map(|item| item.id).collect())
-                    .unwrap_or_default();
-                self.backup_busy = true;
-                self.events.work(move |events| {
-                    events.send(Event::BackupCreated(backup::create(&target, &playing)));
-                });
-            }
-            ui.label(RichText::new("Settings, layouts, web sources and media").color(MUTED));
-        });
-        ui.separator();
-        settings_row(ui, "Restore from backup", |ui| {
-            if ui.add_enabled(idle, egui::Button::new(restore)).clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_title("Choose a RustyKanali backup")
-                    .add_filter("Backup", &["zip"])
-                    .pick_file()
-            {
-                self.backup_busy = true;
-                self.events.work(move |events| {
-                    let manifest = backup::inspect(&path);
-                    events.send(Event::BackupInspected(path, manifest));
-                });
-            }
-        });
+        setting(
+            ui,
+            "Back up everything",
+            Some("Settings, layouts, web sources and media"),
+            |ui| {
+                if settings_ui::button(ui, create, idle).clicked()
+                    && let Some(target) = rfd::FileDialog::new()
+                        .set_title("Save a RustyKanali backup")
+                        .set_file_name(backup::file_name(chrono::Local::now().date_naive()))
+                        .add_filter("Backup", &["zip"])
+                        .save_file()
+                {
+                    let target = backup::with_zip_extension(target);
+                    // What the display plays now, so a restore can play it again.
+                    let playing: Vec<u128> = self
+                        .active
+                        .as_ref()
+                        .map(|layout| layout.items().map(|item| item.id).collect())
+                        .unwrap_or_default();
+                    self.backup_busy = true;
+                    self.events.work(move |events| {
+                        events.send(Event::BackupCreated(backup::create(&target, &playing)));
+                    });
+                }
+            },
+        );
+        setting(
+            ui,
+            "Restore from backup",
+            Some("Replaces settings and media with a backup"),
+            |ui| {
+                if settings_ui::button(ui, restore, idle).clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .set_title("Choose a RustyKanali backup")
+                        .add_filter("Backup", &["zip"])
+                        .pick_file()
+                {
+                    self.backup_busy = true;
+                    self.events.work(move |events| {
+                        let manifest = backup::inspect(&path);
+                        events.send(Event::BackupInspected(path, manifest));
+                    });
+                }
+            },
+        );
+        settings_ui::divider(ui);
+        ui.add_space(8.0);
         ui.label(
             RichText::new(
                 "Backups contain web source header values such as API keys in plain text.",
@@ -1560,6 +1608,50 @@ impl Desktop {
         }
         if restore || cancel || modal.should_close() {
             self.restore_confirm = None;
+        }
+    }
+
+    /// Asks before a Recent tile's prepared media is deleted.
+    fn remove_recent_dialog(&mut self, ctx: &egui::Context) {
+        let Some(layout) = &self.remove_recent else {
+            return;
+        };
+        let name = view::layout_name(layout);
+        let mut remove = false;
+        let mut cancel = false;
+        let modal = view::editor_modal("remove-recent").show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.label(
+                RichText::new(format!("Remove \"{name}\" from Recent?"))
+                    .size(17.0)
+                    .strong(),
+            );
+            ui.add_space(4.0);
+            ui.label("The prepared copy is deleted. Your original file stays.");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                cancel = ui.button("Cancel").clicked();
+                remove = ui.add(view::primary("Remove")).clicked();
+            });
+        });
+        if remove && let Some(layout) = self.remove_recent.take() {
+            match cache::remove(&layout) {
+                Ok(()) => {
+                    let context = self.events.context.clone();
+                    self.recent = cache::recent()
+                        .into_iter()
+                        .map(|item| RecentTile::new(&context, item))
+                        .collect();
+                    self.toasts
+                        .push(Level::Success, format!("Removed \"{name}\" from Recent."));
+                }
+                Err(error) => self.toasts.push(
+                    Level::Error,
+                    format!("Could not remove \"{name}\" from Recent. {error}"),
+                ),
+            }
+        } else if cancel || modal.should_close() {
+            self.remove_recent = None;
         }
     }
 
@@ -1641,74 +1733,99 @@ impl Desktop {
     }
 
     fn device_card(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            section(ui, "Display devices");
-            if ui.button("Refresh").clicked() {
-                self.refresh();
-                self.read_display = self.can_control_display();
-                self.list_requested = self
-                    .devices
-                    .as_ref()
-                    .is_ok_and(|devices| !devices.is_empty());
-            }
+        let chip = match &self.devices {
+            Ok(devices) if !devices.is_empty() => ("Connected", GREEN),
+            Ok(_) => ("No display", MUTED),
+            Err(_) => ("USB error", AMBER),
+        };
+        let mut refresh = false;
+        card_heading(ui, "Displays", Some(chip), |ui| {
+            refresh = settings_ui::button(ui, "Refresh", true).clicked();
         });
-        match &self.devices {
-            Ok(devices) if !devices.is_empty() => {}
+        if refresh {
+            self.refresh();
+            self.read_display = self.can_control_display();
+            self.list_requested = self
+                .devices
+                .as_ref()
+                .is_ok_and(|devices| !devices.is_empty());
+        }
+        let devices = match &self.devices {
+            Ok(devices) if !devices.is_empty() => devices.clone(),
             Ok(_) => {
+                settings_ui::divider(ui);
                 status_dot(ui, MUTED, "No supported TRYX display connected");
                 return;
             }
             Err(error) => {
+                settings_ui::divider(ui);
                 status_dot(ui, AMBER, error.message());
                 return;
             }
         };
-        self.display_selector(ui);
-        let Ok(devices) = &self.devices else { return };
         for (index, model) in devices.iter().enumerate() {
-            ui.separator();
-            let verified = self.display_details.as_ref().filter(|display| {
-                display.usb_id == model.product_id
-                    && devices
-                        .iter()
-                        .filter(|candidate| candidate.product_id == model.product_id)
-                        .count()
-                        == 1
-            });
+            let verified = self
+                .display_details
+                .as_ref()
+                .filter(|display| {
+                    display.usb_id == model.product_id
+                        && devices
+                            .iter()
+                            .filter(|candidate| candidate.product_id == model.product_id)
+                            .count()
+                            == 1
+                })
+                .map(|display| (display.firmware.clone(), display.app.clone()));
             let name = model.name;
-            if verified.is_some() {
-                status_dot(ui, GREEN, &format!("TRYX {name} verified"));
+            let (width, height) = model.format.dimensions();
+            let layouts = if model.format.supports_split() {
+                "Full screen and split screen"
             } else {
-                status_dot(ui, MUTED, &format!("{name} USB ID detected"));
+                "Full screen"
+            };
+            let mut summary = vec![format!("{width} × {height}")];
+            match &verified {
+                Some((firmware, _)) if !firmware.is_empty() => {
+                    summary.push(format!("firmware {firmware}"));
+                }
+                Some(_) => {}
+                None => summary.push("not verified yet".into()),
             }
-            egui::Grid::new(("display-device", index))
-                .min_row_height(20.0)
-                .spacing(vec2(24.0, 6.0))
-                .show(ui, |ui| {
-                    let usb_id = model.product_id.to_ascii_uppercase();
-                    detail(ui, "USB ID", &format!("391A:{usb_id}"));
-                    detail(ui, "Connection", "USB printer interface");
-                    let (width, height) = model.format.dimensions();
-                    detail(ui, "Resolution", &format!("{width} × {height}"));
-                    detail(
-                        ui,
-                        "Playback layouts",
-                        if model.format.supports_split() {
-                            "Full screen and split screen"
-                        } else {
-                            "Full screen"
-                        },
-                    );
-                    if let Some(display) = verified {
-                        if !display.firmware.is_empty() {
-                            detail(ui, "Firmware", &display.firmware);
-                        }
-                        if !display.app.is_empty() {
-                            detail(ui, "Device app", &display.app);
-                        }
+            summary.push(layouts.to_lowercase());
+            let title = if verified.is_some() {
+                format!("TRYX {name}")
+            } else {
+                name.to_owned()
+            };
+            let open = self.display_details_open.contains(&index);
+            let mut toggle = false;
+            setting(ui, &title, Some(&summary.join(" · ")), |ui| {
+                let label = if open { "Hide details" } else { "Details" };
+                toggle = settings_ui::button(ui, label, true).clicked();
+            });
+            if toggle && !self.display_details_open.remove(&index) {
+                self.display_details_open.insert(index);
+            }
+            if open {
+                let usb_id = model.product_id.to_ascii_uppercase();
+                let mut rows = vec![
+                    ("USB ID", format!("391A:{usb_id}")),
+                    ("Connection", "USB printer interface".to_owned()),
+                    ("Resolution", format!("{width} × {height}")),
+                    ("Playback layouts", layouts.to_owned()),
+                ];
+                if let Some((firmware, app)) = verified {
+                    if !firmware.is_empty() {
+                        rows.push(("Firmware", firmware));
                     }
-                });
+                    if !app.is_empty() {
+                        rows.push(("Device app", app));
+                    }
+                }
+                settings_ui::details(ui, ("display-device", index), &rows);
+            }
         }
+        self.display_selector(ui);
         if let Some(error) = &self.display_error {
             ui.label(RichText::new(error).color(AMBER));
         }
@@ -1723,28 +1840,44 @@ impl Desktop {
                 let current = list
                     .current()
                     .and_then(|key| displays.iter().position(|display| display.key == key));
-                settings_row(ui, "Playback display", |ui| {
-                    ui.add_enabled_ui(enabled, |ui| {
-                        egui::ComboBox::from_id_salt("playback-display")
-                            .selected_text(current.map_or_else(
-                                || "Choose a display".into(),
-                                |index| display_label(displays, index),
-                            ))
-                            .show_ui(ui, |ui| {
-                                for (index, display) in displays.iter().enumerate() {
-                                    if ui
-                                        .selectable_label(
-                                            current == Some(index),
-                                            display_label(displays, index),
-                                        )
-                                        .clicked()
-                                    {
-                                        selected = Some(display.key.clone());
-                                    }
-                                }
-                            });
-                    });
-                });
+                let labels: Vec<String> = (0..displays.len())
+                    .map(|index| display_label(displays, index))
+                    .collect();
+                setting(
+                    ui,
+                    "Playback display",
+                    Some("Used when more than one display is connected"),
+                    |ui| {
+                        ui.add_enabled_ui(enabled, |ui| {
+                            let shown = current.map_or_else(
+                                || "Choose a display".to_owned(),
+                                |index| labels[index].clone(),
+                            );
+                            dropdown::dropdown(
+                                ui,
+                                "playback-display",
+                                shown,
+                                220.0,
+                                dropdown::MIN_LIST_WIDTH,
+                                dropdown::Look::Field,
+                                |ui| {
+                                    dropdown::list(ui, |ui| {
+                                        for (index, label) in labels.iter().enumerate() {
+                                            if dropdown::option(
+                                                ui,
+                                                current == Some(index),
+                                                label,
+                                                None,
+                                            ) {
+                                                selected = Some(displays[index].key.clone());
+                                            }
+                                        }
+                                    });
+                                },
+                            );
+                        });
+                    },
+                );
             }
             [display]
                 if list
@@ -1752,14 +1885,16 @@ impl Desktop {
                     .as_ref()
                     .is_some_and(|key| key != &display.key) =>
             {
-                settings_row(ui, "Selected display is disconnected", |ui| {
-                    if ui
-                        .add_enabled(enabled, egui::Button::new("Use connected display"))
-                        .clicked()
-                    {
-                        selected = Some(display.key.clone());
-                    }
-                });
+                setting(
+                    ui,
+                    "Selected display is disconnected",
+                    Some("Play on the display that is connected now"),
+                    |ui| {
+                        if settings_ui::button(ui, "Use connected display", enabled).clicked() {
+                            selected = Some(display.key.clone());
+                        }
+                    },
+                );
             }
             _ => {}
         }
@@ -1771,18 +1906,28 @@ impl Desktop {
         }
     }
     fn ffmpeg_card(&mut self, ui: &mut egui::Ui) {
-        section(ui, "FFmpeg");
+        let chip = match self.ffmpeg_status {
+            Some(true) => Some(("Works", GREEN)),
+            Some(false) => Some(("Failed", AMBER)),
+            None => None,
+        };
+        card_heading(ui, "FFmpeg", chip, |_| {});
         let idle = self.encoder_job.is_none();
-        let label = "Automatic detection";
-        settings_row(ui, label, |ui| {
-            if toggle_switch(ui, label, self.automatic_encoder, idle) {
-                let enabled = !self.automatic_encoder;
-                match settings::set_automatic_ffmpeg(enabled) {
-                    Ok(()) => self.automatic_encoder = enabled,
-                    Err(error) => self.toasts.push(Level::Error, error.to_string()),
+        let label = "Find FFmpeg automatically";
+        setting(
+            ui,
+            label,
+            Some("Uses the FFmpeg on the system PATH"),
+            |ui| {
+                if toggle_switch(ui, label, self.automatic_encoder, idle) {
+                    let enabled = !self.automatic_encoder;
+                    match settings::set_automatic_ffmpeg(enabled) {
+                        Ok(()) => self.automatic_encoder = enabled,
+                        Err(error) => self.toasts.push(Level::Error, error.to_string()),
+                    }
                 }
-            }
-        });
+            },
+        );
         let download_to = self
             .folder
             .clone()
@@ -1804,58 +1949,62 @@ impl Desktop {
                 "Choose a folder containing FFmpeg".into(),
             )
         };
+        settings_ui::divider(ui);
+        ui.add_space(10.0);
+        ui.label(RichText::new(label).size(13.5).color(TEXT));
+        ui.add_space(4.0);
         Frame::new()
             .fill(INSET)
-            .corner_radius(8)
-            .inner_margin(egui::Margin::symmetric(12, 8))
+            .corner_radius(7)
+            .inner_margin(egui::Margin::symmetric(10, 7))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 3.0;
-                ui.label(RichText::new(label).size(12.0).color(MUTED));
-                ui.add(Label::new(location).wrap());
+                ui.add(Label::new(RichText::new(location).size(12.5).color(MUTED)).wrap());
             });
-        ui.horizontal_wrapped(|ui| {
-            if !self.automatic_encoder
-                && ui
-                    .add_enabled(idle, egui::Button::new("Choose folder…"))
-                    .clicked()
-            {
-                self.browse_encoder();
-            }
-            // Linux distributions package FFmpeg, so only Windows downloads it.
-            #[cfg(windows)]
-            if !self.automatic_encoder
-                && let Some(folder) = download_to
-                && ui.add_enabled(idle, primary("Download FFmpeg")).clicked()
-            {
-                self.encoder_job = Some(EncoderJob::Downloading(None));
-                self.events.work(move |events| {
-                    let result = ffmpeg::download(&folder, |progress| {
-                        events.send(Event::DownloadProgress(progress))
-                    })
-                    .and_then(|executable| Ok(settings::set_ffmpeg(&executable)?));
-                    events.send(Event::DownloadDone(result));
-                });
-            }
-            if (self.automatic_encoder || self.encoder.is_some())
-                && ui
-                    .add_enabled(
+        ui.add_space(8.0);
+        // The actions sit at the right, the one used most at the far right.
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), 30.0),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let testing = matches!(self.encoder_job, Some(EncoderJob::Testing));
+                if (self.automatic_encoder || self.encoder.is_some())
+                    && settings_ui::button(
+                        ui,
+                        if testing { "Testing…" } else { "Test FFmpeg" },
                         idle,
-                        egui::Button::new(
-                            if matches!(self.encoder_job, Some(EncoderJob::Testing)) {
-                                "Testing…"
-                            } else {
-                                "Test FFmpeg"
-                            },
-                        ),
                     )
                     .clicked()
-            {
-                self.encoder_job = Some(EncoderJob::Testing);
-                self.events
-                    .work(|events| events.send(Event::FfmpegCheck(ffmpeg::check())));
-            }
-        });
+                {
+                    self.encoder_job = Some(EncoderJob::Testing);
+                    self.events
+                        .work(|events| events.send(Event::FfmpegCheck(ffmpeg::check())));
+                }
+                // Linux distributions package FFmpeg, so only Windows downloads it.
+                #[cfg(windows)]
+                if !self.automatic_encoder
+                    && let Some(folder) = download_to
+                    && ui
+                        .add_enabled(idle, primary("Download FFmpeg").min_size(vec2(0.0, 30.0)))
+                        .clicked()
+                {
+                    self.encoder_job = Some(EncoderJob::Downloading(None));
+                    self.events.work(move |events| {
+                        let result = ffmpeg::download(&folder, |progress| {
+                            events.send(Event::DownloadProgress(progress))
+                        })
+                        .and_then(|executable| Ok(settings::set_ffmpeg(&executable)?));
+                        events.send(Event::DownloadDone(result));
+                    });
+                }
+                if !self.automatic_encoder
+                    && settings_ui::button(ui, "Choose folder…", idle).clicked()
+                {
+                    self.browse_encoder();
+                }
+            },
+        );
         if let Some(EncoderJob::Downloading(progress)) = &self.encoder_job {
             let (label, fraction) = download_progress(progress.as_ref());
             ui.label(RichText::new(label).color(MUTED));
@@ -1993,6 +2142,7 @@ impl eframe::App for Desktop {
         self.poll_updates(ctx);
         self.crop_dialog(ctx);
         self.restore_dialog(ctx);
+        self.remove_recent_dialog(ctx);
         self.sensors_wanted = self.page == Page::SystemInfo;
         if self.page != Page::SystemInfo {
             self.web_requested = false;
@@ -2005,19 +2155,6 @@ impl eframe::App for Desktop {
             tray.set_menu(&menu);
         }
     }
-}
-
-fn detail(ui: &mut egui::Ui, label: &str, value: &str) {
-    ui.label(RichText::new(label).color(MUTED));
-    ui.label(value);
-    ui.end_row();
-}
-
-fn settings_row(ui: &mut egui::Ui, label: &str, action: impl FnOnce(&mut egui::Ui)) {
-    ui.horizontal(|ui| {
-        ui.label(label);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), action);
-    });
 }
 
 fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {

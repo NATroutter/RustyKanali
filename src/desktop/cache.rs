@@ -297,6 +297,38 @@ fn remember_split_at(folder: &Path, left: u128, right: u128) -> io::Result<()> {
         .set_modified(SystemTime::now())
 }
 
+/// Removes a Recent tile from the media cache.
+pub fn remove(layout: &Layout<Recent>) -> io::Result<()> {
+    remove_at(&crate::settings::media_cache()?, layout)
+}
+
+/// A full screen tile loses its record. A split tile loses its marker, and
+/// each half that no other split marker uses. Files already gone are fine.
+fn remove_at(directory: &Path, layout: &Layout<Recent>) -> io::Result<()> {
+    let delete = |name: String| match fs::remove_file(directory.join(name)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    };
+    match layout {
+        Layout::Full(item) => delete(format!("{:032x}.media", item.id)),
+        Layout::Split(left, right) => {
+            delete(format!("{:032x}-{:032x}.split", left.id, right.id))?;
+            let markers: Vec<String> = directory
+                .read_dir()?
+                .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                .filter(|name| name.ends_with(".split"))
+                .collect();
+            for id in [left.id, right.id] {
+                let hex = format!("{id:032x}");
+                if !markers.iter().any(|marker| marker.contains(&hex)) {
+                    delete(format!("{hex}.media"))?;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Removes old cache entries. Keeps the baked media of listed recent items
 /// for `shapes_hash`, the shapes of the display in use.
 pub fn trim(shapes_hash: Option<u64>) {

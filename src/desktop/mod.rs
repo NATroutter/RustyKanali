@@ -3,6 +3,7 @@ mod backup;
 mod cache;
 mod crop;
 mod process_job;
+mod settings_ui;
 mod system_info;
 mod tasks;
 mod toasts;

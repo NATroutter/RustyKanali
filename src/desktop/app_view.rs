@@ -5,6 +5,7 @@ use crate::overlay::text::Values;
 use super::super::system_info::canvas::Background;
 use super::super::system_info::page::ApplyState;
 use super::super::system_info::web_sources;
+use super::super::system_info::widgets::{Icon, paint_icon};
 
 /// How long "Shapes applied to the display." stays.
 const SHAPES_APPLIED_NOTICE: Duration = Duration::from_secs(4);
@@ -447,14 +448,7 @@ impl Desktop {
         let service = painter.text(
             bar.right_center(),
             Align2::RIGHT_CENTER,
-            format!(
-                "Service · {}",
-                if self.service == ServiceState::Stopped && self.standalone_active {
-                    "Stopped · Standalone"
-                } else {
-                    self.service.message()
-                }
-            ),
+            topbar_service(self.service, self.standalone_active),
             FontId::proportional(13.0),
             MUTED,
         );
@@ -726,6 +720,7 @@ impl Desktop {
             * (RecentTile::WIDTH + spacing);
         let row_height = RecentTile::HEIGHT + 2.0;
         let mut selected = None;
+        let mut removing = None;
         ui.allocate_ui_with_layout(
             vec2(width, row_height),
             egui::Layout::left_to_right(Align::Center),
@@ -763,8 +758,14 @@ impl Desktop {
                                         .map(|item| item.id)
                                         .eq(tile.layout.items().map(|item| item.id))
                                 });
-                                if tile.show(ui, active) {
-                                    selected = Some(tile.layout.clone());
+                                match tile.show(ui, active) {
+                                    Some(TileClick::Play) => {
+                                        selected = Some(tile.layout.clone());
+                                    }
+                                    Some(TileClick::Remove) => {
+                                        removing = Some(tile.layout.clone());
+                                    }
+                                    None => {}
                                 }
                             }
                         },
@@ -785,6 +786,9 @@ impl Desktop {
         );
         if let Some(layout) = selected {
             self.play_recent(layout);
+        }
+        if removing.is_some() {
+            self.remove_recent = removing;
         }
     }
 }
@@ -1177,6 +1181,12 @@ pub(super) fn carousel_arrow(ui: &mut Ui, direction: f32, height: f32, enabled: 
     }
 }
 
+/// What a click on a Recent tile asks for.
+pub(super) enum TileClick {
+    Play,
+    Remove,
+}
+
 pub(super) struct RecentTile {
     pub(super) layout: Layout<Recent>,
     images: Layout<Option<TextureHandle>>,
@@ -1202,7 +1212,11 @@ impl RecentTile {
         }
     }
 
-    fn show(&self, ui: &mut Ui, active: bool) -> bool {
+    /// Size of the remove button and its gap to the picture's corner.
+    const REMOVE_SIZE: f32 = 24.0;
+    const REMOVE_INSET: f32 = 6.0;
+
+    fn show(&self, ui: &mut Ui, active: bool) -> Option<TileClick> {
         let (rect, response) =
             ui.allocate_exact_size(vec2(Self::WIDTH, Self::HEIGHT), Sense::click());
         let response = response.on_hover_cursor(CursorIcon::PointingHand);
@@ -1260,7 +1274,40 @@ impl RecentTile {
                 MUTED,
             );
         }
-        response.on_hover_text(&self.title).clicked()
+        let mut click = response
+            .on_hover_text(&self.title)
+            .clicked()
+            .then_some(TileClick::Play);
+        // The remove button sits over the picture while the pointer is on
+        // the tile. Registered after the tile, it takes the click.
+        if ui.rect_contains_pointer(rect) {
+            let corner = rect.min + vec2(Self::WIDTH - 5.0, 5.0);
+            let button = Rect::from_min_size(
+                corner + vec2(-Self::REMOVE_INSET - Self::REMOVE_SIZE, Self::REMOVE_INSET),
+                vec2(Self::REMOVE_SIZE, Self::REMOVE_SIZE),
+            );
+            let ids: Vec<u128> = self.layout.items().map(|item| item.id).collect();
+            let remove = ui
+                .interact(button, ui.id().with(("remove-recent", ids)), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("Remove from Recent");
+            let fill = if remove.hovered() {
+                ACCENT
+            } else {
+                Color32::from_black_alpha(170)
+            };
+            ui.painter().rect_filled(button, 6, fill);
+            paint_icon(
+                ui.painter(),
+                button.shrink(4.0),
+                Icon::Delete,
+                Color32::WHITE,
+            );
+            if remove.clicked() {
+                click = Some(TileClick::Remove);
+            }
+        }
+        click
     }
 }
 
@@ -1291,7 +1338,22 @@ fn thumbnail(recent: &[RecentTile], id: u128) -> Option<&TextureHandle> {
         })
 }
 
-fn layout_name(layout: &Layout<Recent>) -> String {
+/// The top bar's one phrase for what drives the display: the service, or
+/// this app on its own ("Standalone").
+pub(super) fn topbar_service(state: ServiceState, standalone: bool) -> &'static str {
+    match state {
+        ServiceState::Running => "Service running",
+        ServiceState::Starting => "Service starting",
+        ServiceState::Stopping => "Service stopping",
+        ServiceState::Unavailable => "Service unavailable",
+        // Without a service the app drives the display itself.
+        ServiceState::Absent => "Standalone",
+        ServiceState::Stopped if standalone => "Standalone",
+        ServiceState::Stopped => "Service stopped",
+    }
+}
+
+pub(super) fn layout_name(layout: &Layout<Recent>) -> String {
     match layout {
         Layout::Full(item) => item.name.clone(),
         Layout::Split(left, right) => format!("{} + {}", left.name, right.name),
