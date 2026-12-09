@@ -1,6 +1,7 @@
 //! The System info page: the overlay editor and its settings.
 
 pub mod canvas;
+pub mod color_picker;
 pub mod editor;
 pub mod geometry;
 pub mod history;

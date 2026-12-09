@@ -261,6 +261,49 @@ impl Editor {
         }
     }
 
+    /// Moves `element` among the layer rows of its kind. `gap` counts the
+    /// places between rows from the top: 0 is above the first row. False
+    /// when the order stays the same.
+    pub fn move_layer(&mut self, layout: &mut Layout, element: ElementRef, gap: usize) -> bool {
+        /// The new vector index, or `None` when the element stays.
+        fn target(len: usize, index: usize, gap: usize) -> Option<usize> {
+            // Rows list the vector from the end, so row `r` is index `len - 1 - r`.
+            let row = len - 1 - index;
+            let row_after = if gap > row { gap - 1 } else { gap }.min(len - 1);
+            (row_after != row).then(|| len - 1 - row_after)
+        }
+        let found = match element {
+            ElementRef::Text(id) => layout
+                .texts
+                .iter()
+                .position(|text| text.id == id)
+                .map(|index| (index, layout.texts.len())),
+            ElementRef::Shape(id) => layout
+                .shapes
+                .iter()
+                .position(|shape| shape.id == id)
+                .map(|index| (index, layout.shapes.len())),
+        };
+        let Some((index, len)) = found else {
+            return false;
+        };
+        let Some(to) = target(len, index, gap) else {
+            return false;
+        };
+        self.record(layout);
+        match element {
+            ElementRef::Text(_) => {
+                let text = layout.texts.remove(index);
+                layout.texts.insert(to, text);
+            }
+            ElementRef::Shape(_) => {
+                let shape = layout.shapes.remove(index);
+                layout.shapes.insert(to, shape);
+            }
+        }
+        true
+    }
+
     /// Copies the selected element one grid step down and right, and
     /// selects the copy.
     pub fn duplicate(
@@ -492,6 +535,49 @@ mod tests {
         assert_eq!(layout, edited);
         assert!(editor.undo(&mut layout));
         assert_eq!(layout, added);
+    }
+
+    #[test]
+    fn moving_a_layer_reorders_within_its_kind_and_can_be_undone() {
+        let mut editor = Editor::default();
+        let mut layout = Layout::default();
+        for _ in 0..3 {
+            editor
+                .add_text(&mut layout, Editor::static_kind(), None, DISPLAY)
+                .unwrap();
+        }
+        let ids = |layout: &Layout| layout.texts.iter().map(|text| text.id).collect::<Vec<_>>();
+        let [a, b, c] = ids(&layout)[..] else {
+            panic!("expected three texts");
+        };
+        let before = layout.clone();
+        // The rows show the top element first: c, b, a. Move a to the top.
+        assert!(editor.move_layer(&mut layout, ElementRef::Text(a), 0));
+        assert_eq!(ids(&layout), [b, c, a]);
+        // Gap 3 is under the last row.
+        assert!(editor.move_layer(&mut layout, ElementRef::Text(a), 3));
+        assert_eq!(ids(&layout), [a, b, c]);
+        // Dropping a row next to itself changes nothing and adds no undo step.
+        assert!(!editor.move_layer(&mut layout, ElementRef::Text(c), 0));
+        assert!(!editor.move_layer(&mut layout, ElementRef::Text(c), 1));
+        assert!(editor.undo(&mut layout));
+        assert!(editor.undo(&mut layout));
+        assert_eq!(layout, before);
+    }
+
+    #[test]
+    fn moving_a_shape_layer_changes_the_paint_order() {
+        let mut editor = Editor::default();
+        let mut layout = Layout::default();
+        let first = editor
+            .add_shape(&mut layout, Editor::ellipse_kind(), None, DISPLAY)
+            .unwrap();
+        editor
+            .add_shape(&mut layout, Editor::line_kind(), None, DISPLAY)
+            .unwrap();
+        assert!(editor.move_layer(&mut layout, first, 0));
+        assert_eq!(ElementRef::Shape(layout.shapes[1].id), first);
+        assert!(!editor.move_layer(&mut layout, ElementRef::Shape(999), 0));
     }
 
     #[test]

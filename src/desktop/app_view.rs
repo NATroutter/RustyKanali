@@ -184,8 +184,16 @@ impl Desktop {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(CANVAS))
             .show(ctx, |ui| {
+                // Dragging in the editor moves elements, so the page does not
+                // scroll by dragging there.
+                let source = if self.page == Page::SystemInfo {
+                    super::super::system_info::widgets::NO_DRAG
+                } else {
+                    egui::scroll_area::ScrollSource::ALL
+                };
                 ScrollArea::vertical()
                     .auto_shrink([false, false])
+                    .scroll_source(source)
                     .show(ui, |ui| {
                         Frame::new()
                             .inner_margin(egui::Margin::symmetric(30, 24))

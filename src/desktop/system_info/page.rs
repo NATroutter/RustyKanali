@@ -14,7 +14,8 @@ use super::history::History;
 use super::library::{LayerRow, LibraryItem, layer_rows};
 use super::panel;
 use super::widgets::{
-    CONTROL_HEIGHT, Icon, caps, card, compact, dot_label, icon_button, paint_icon, pill, tag,
+    CONTROL_HEIGHT, Icon, NO_DRAG, caps, card, compact, dot_label, icon_button, paint_icon, pill,
+    tag,
 };
 use crate::desktop::app::view::{
     ACCENT, AMBER, BORDER, GREEN, HOVER, INSET, MUTED, SELECTED, SURFACE, TEXT, editor_modal,
@@ -39,8 +40,8 @@ const MIN_CENTER: f32 = 520.0;
 const MIN_CANVAS_HEIGHT: f32 = 200.0;
 /// The smallest height of the properties under the canvas.
 const MIN_STACKED_PANEL: f32 = 300.0;
-/// Room under the editor for the status card and the page margin.
-const STATUS_ROOM: f32 = 76.0;
+/// The page margin above and below, set by the app around every page.
+const PAGE_MARGIN: f32 = 24.0;
 /// The grid steps the user can choose, in display pixels.
 const GRIDS: [u32; 4] = [10, 20, 40, 80];
 
@@ -125,6 +126,8 @@ pub fn show(ui: &mut Ui, state: PageState<'_>) -> Outcome {
         text_status,
     } = state;
     compact(ui);
+    // The top of the page content, above any notice the app shows first.
+    let page_top = ui.max_rect().top();
     let mut outcome = Outcome::default();
     let display = format.dimensions();
     let key = format_key(format);
@@ -142,17 +145,26 @@ pub fn show(ui: &mut Ui, state: PageState<'_>) -> Outcome {
             .insert(key.to_owned(), layout.shapes.clone());
     }
     ui.add_space(10.0);
-    if let Some(error) = sensors_error {
-        notice(ui, Tone::Error, |ui| {
-            ui.vertical(|ui| {
-                ui.label(RichText::new("Sensors unavailable").strong());
-                ui.label(RichText::new(error).size(12.0));
-            });
-        });
-    }
-    if info.enabled && (banner == Banner::ShapesChanged || !matches!(apply, ApplyState::Idle)) {
-        shapes_banner(ui, &apply, playing, editor, layout, key, &mut outcome);
-    }
+    // One strip of a fixed height for every message, so the editor under it
+    // never moves.
+    status_strip(
+        ui,
+        &Strip {
+            enabled: info.enabled,
+            banner,
+            no_shapes: layout.shapes.is_empty(),
+            apply: &apply,
+            playing,
+            text_status: &text_status,
+            sensors,
+            sensors_error,
+        },
+        editor,
+        layout,
+        key,
+        &mut outcome,
+    );
+    ui.add_space(GAP - ui.spacing().item_spacing.y);
 
     // The editor columns fill the window height. A narrow window puts the
     // properties under the canvas, so the canvas keeps a usable size.
@@ -169,7 +181,11 @@ pub fn show(ui: &mut Ui, state: PageState<'_>) -> Outcome {
     } else {
         0.0
     };
-    let visible = ui.clip_rect().bottom() - ui.cursor().top() - STATUS_ROOM;
+    // The room under the header in the window. It comes from the window
+    // height and the page offset, not the scrolled position, so scrolling
+    // does not change the size of the editor.
+    let offset = ui.cursor().top() - page_top;
+    let visible = ui.clip_rect().height() - 2.0 * PAGE_MARGIN - offset;
     // On a very wide window the canvas is as tall as the window allows and
     // sits in the middle of the free space.
     // A narrow window scrolls instead, so its canvas keeps the full width.
@@ -191,7 +207,7 @@ pub fn show(ui: &mut Ui, state: PageState<'_>) -> Outcome {
         column(ui, LEFT_PANEL, height, |ui| {
             filled_card(ui, |ui| {
                 library(ui, editor, layout, display, &mut outcome);
-                layers(ui, editor, layout);
+                layers(ui, editor, layout, &mut outcome);
             });
         });
         // Taken by whichever column shows the properties.
@@ -248,9 +264,6 @@ pub fn show(ui: &mut Ui, state: PageState<'_>) -> Outcome {
     }
     reset_dialog(ui, editor, layout, &mut outcome);
     element_keys(ui, editor, layout, display, &mut outcome);
-    let banner = banner_state(layout, info.baked_hashes.get(key).copied());
-    ui.add_space(GAP - ui.spacing().item_spacing.y);
-    status_bar(ui, &text_status, banner, layout, sensors, sensors_error);
     outcome
 }
 
@@ -274,16 +287,45 @@ fn filled_card(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
     });
 }
 
-#[derive(Clone, Copy)]
-enum Tone {
-    Warning,
-    Done,
-    Error,
+/// What the status strip reports.
+struct Strip<'a> {
+    enabled: bool,
+    banner: Banner,
+    no_shapes: bool,
+    apply: &'a ApplyState,
+    playing: bool,
+    text_status: &'a Result<String, String>,
+    sensors: &'a [Sensor],
+    sensors_error: Option<&'a str>,
 }
 
-/// A tinted strip above the editor.
-fn notice(ui: &mut Ui, tone: Tone, content: impl FnOnce(&mut Ui)) {
+#[derive(Clone, Copy)]
+enum Tone {
+    Neutral,
+    Warning,
+    Done,
+}
+
+/// The strip under the header. It has one height for every message: the
+/// state of the text, the shapes and the sensors, or the shapes that wait
+/// for "Apply to media".
+fn status_strip(
+    ui: &mut Ui,
+    strip: &Strip<'_>,
+    editor: &mut Editor,
+    layout: &mut Layout,
+    key: &str,
+    outcome: &mut Outcome,
+) {
+    let pending = strip.enabled && strip.banner == Banner::ShapesChanged;
+    let tone = match strip.apply {
+        ApplyState::Working(..) => Tone::Warning,
+        ApplyState::Applied => Tone::Done,
+        ApplyState::Idle if pending => Tone::Warning,
+        ApplyState::Idle => Tone::Neutral,
+    };
     let (fill, stroke, text) = match tone {
+        Tone::Neutral => (SURFACE, BORDER, MUTED),
         Tone::Warning => (
             Color32::from_rgb(71, 55, 29),
             Color32::from_rgb(120, 90, 40),
@@ -294,137 +336,142 @@ fn notice(ui: &mut Ui, tone: Tone, content: impl FnOnce(&mut Ui)) {
             Color32::from_rgb(50, 110, 90),
             Color32::from_rgb(118, 222, 178),
         ),
-        Tone::Error => (
-            ACCENT.gamma_multiply(0.14),
-            ACCENT.gamma_multiply(0.6),
-            Color32::from_rgb(250, 170, 175),
-        ),
     };
     Frame::new()
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, stroke))
         .corner_radius(8)
-        .inner_margin(egui::Margin::symmetric(12, 7))
+        .inner_margin(egui::Margin::symmetric(12, 6))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.visuals_mut().override_text_color = Some(text);
-            ui.horizontal(content);
+            let size = vec2(ui.available_width(), CONTROL_HEIGHT);
+            ui.allocate_ui_with_layout(
+                size,
+                egui::Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_min_size(size);
+                    ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                    match strip.apply {
+                        ApplyState::Working(message, fraction) => {
+                            message_label(ui, message, text, 200.0);
+                            right(ui, |ui| {
+                                ui.add(
+                                    egui::ProgressBar::new(fraction.unwrap_or(0.0))
+                                        .animate(fraction.is_none())
+                                        .desired_width(180.0)
+                                        .desired_height(6.0)
+                                        .fill(AMBER),
+                                );
+                            });
+                        }
+                        ApplyState::Applied => {
+                            message_label(ui, "Shapes applied to the display.", text, 0.0);
+                        }
+                        ApplyState::Idle if pending => {
+                            let message = if strip.playing {
+                                "Shapes changed. They show on the display after you apply them to the media."
+                            } else {
+                                "Shapes changed. Nothing from RustyKanali plays, so they are applied on a black background."
+                            };
+                            message_label(ui, message, text, 230.0);
+                            right(ui, |ui| {
+                                pending_buttons(ui, editor, layout, key, outcome);
+                            });
+                        }
+                        ApplyState::Idle => status_dots(ui, strip),
+                    }
+                },
+            );
         });
-    ui.add_space(GAP - ui.spacing().item_spacing.y);
 }
 
-fn shapes_banner(
+/// A one line message that leaves `room` for controls on the right.
+fn message_label(ui: &mut Ui, message: &str, color: Color32, room: f32) {
+    let width = (ui.available_width() - room).max(0.0);
+    ui.add_sized(
+        [width, CONTROL_HEIGHT],
+        egui::Label::new(RichText::new(message).color(color)).truncate(),
+    )
+    .on_hover_text(message);
+}
+
+fn right(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
+    ui.with_layout(egui::Layout::right_to_left(Align::Center), content);
+}
+
+/// "Apply to media" and "Discard", right to left.
+fn pending_buttons(
     ui: &mut Ui,
-    apply: &ApplyState,
-    playing: bool,
     editor: &mut Editor,
     layout: &mut Layout,
     key: &str,
     outcome: &mut Outcome,
 ) {
-    match apply {
-        ApplyState::Working(message, fraction) => notice(ui, Tone::Warning, |ui| {
-            ui.label(message);
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                ui.add(
-                    egui::ProgressBar::new(fraction.unwrap_or(0.0))
-                        .animate(fraction.is_none())
-                        .desired_width(180.0)
-                        .desired_height(6.0)
-                        .fill(AMBER),
-                );
-            });
-        }),
-        ApplyState::Applied => notice(ui, Tone::Done, |ui| {
-            ui.label("Shapes applied to the display.");
-            ui.add_space(CONTROL_HEIGHT);
-        }),
-        ApplyState::Idle => notice(ui, Tone::Warning, |ui| {
-            let text = if playing {
-                "Shapes changed. They show on the display after you apply them to the media."
-            } else {
-                "Shapes changed. Nothing from RustyKanali plays, so they are applied on a black background."
-            };
-            ui.label(text);
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                ui.visuals_mut().override_text_color = None;
-                if ui.add(primary("Apply to media")).clicked() {
-                    outcome.apply_shapes = true;
-                }
-                let baked = editor.baked_shapes.get(key).cloned();
-                if ui
-                    .add_enabled(
-                        baked.is_some(),
-                        egui::Button::new("Discard").fill(Color32::TRANSPARENT),
-                    )
-                    .on_hover_text("Put back the shapes that the media has")
-                    .on_disabled_hover_text("The shapes in the media are not known.")
-                    .clicked()
-                    && let Some(shapes) = baked
-                {
-                    editor.replace_shapes(layout, shapes);
-                    outcome.changed = true;
-                }
-            });
-        }),
+    if ui.add(primary("Apply to media")).clicked() {
+        outcome.apply_shapes = true;
+    }
+    let baked = editor.baked_shapes.get(key).cloned();
+    if ui
+        .add_enabled(
+            baked.is_some(),
+            egui::Button::new("Discard").fill(Color32::TRANSPARENT),
+        )
+        .on_hover_text("Put back the shapes that the media has")
+        .on_disabled_hover_text("The shapes in the media are not known.")
+        .clicked()
+        && let Some(shapes) = baked
+    {
+        editor.replace_shapes(layout, shapes);
+        outcome.changed = true;
     }
 }
 
-fn status_bar(
-    ui: &mut Ui,
-    text_status: &Result<String, String>,
-    banner: Banner,
-    layout: &Layout,
-    sensors: &[Sensor],
-    sensors_error: Option<&str>,
-) {
-    card(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 18.0;
-            match text_status {
-                Ok(text) if text == "Text off" => dot_label(ui, MUTED, text, MUTED),
-                Ok(text) => dot_label(ui, GREEN, text, MUTED),
-                Err(reason) => dot_label(ui, AMBER, reason, AMBER),
-            }
-            match banner {
-                Banner::Hidden if layout.shapes.is_empty() => {
-                    dot_label(ui, MUTED, "No shapes", MUTED);
-                }
-                Banner::Hidden => dot_label(ui, GREEN, "Shapes baked into the media", MUTED),
-                Banner::ShapesChanged => dot_label(ui, AMBER, "Shapes not applied", AMBER),
-            }
-            let source = if cfg!(windows) {
-                "LibreHardwareMonitor"
-            } else {
-                "this PC"
-            };
-            if sensors_error.is_some() {
-                dot_label(ui, AMBER, "Sensors unavailable", AMBER);
-            } else if sensors.is_empty() {
-                dot_label(ui, MUTED, "Sensors not read yet", MUTED);
-            } else {
-                dot_label(
-                    ui,
-                    GREEN,
-                    &format!("{} sensors found ({source})", sensors.len()),
-                    MUTED,
-                );
-            }
-            if cfg!(windows)
-                && !sensors.is_empty()
-                && !sensors.iter().any(|sensor| sensor.id == "cpu.temperature")
-            {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    dot_label(ui, AMBER, "CPU temperature needs PawnIO.", AMBER);
-                    ui.hyperlink_to(
-                        RichText::new("Install PawnIO").size(12.0),
-                        "https://pawnio.eu",
-                    );
-                });
-            }
+fn status_dots(ui: &mut Ui, strip: &Strip<'_>) {
+    ui.spacing_mut().item_spacing.x = 18.0;
+    match strip.text_status {
+        Ok(text) if text == "Text off" => dot_label(ui, MUTED, text, MUTED),
+        Ok(text) => dot_label(ui, GREEN, text, MUTED),
+        Err(reason) => dot_label(ui, AMBER, reason, AMBER),
+    }
+    match strip.banner {
+        Banner::Hidden if strip.no_shapes => dot_label(ui, MUTED, "No shapes", MUTED),
+        Banner::Hidden => dot_label(ui, GREEN, "Shapes baked into the media", MUTED),
+        Banner::ShapesChanged => dot_label(ui, AMBER, "Shapes not applied", AMBER),
+    }
+    let source = if cfg!(windows) {
+        "LibreHardwareMonitor"
+    } else {
+        "this PC"
+    };
+    if let Some(error) = strip.sensors_error {
+        ui.scope(|ui| dot_label(ui, ACCENT, "Sensors unavailable", ACCENT))
+            .response
+            .on_hover_text(error);
+    } else if strip.sensors.is_empty() {
+        dot_label(ui, MUTED, "Sensors not read yet", MUTED);
+    } else {
+        dot_label(
+            ui,
+            GREEN,
+            &format!("{} sensors found ({source})", strip.sensors.len()),
+            MUTED,
+        );
+    }
+    if cfg!(windows)
+        && !strip.sensors.is_empty()
+        && !strip
+            .sensors
+            .iter()
+            .any(|sensor| sensor.id == "cpu.temperature")
+    {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            dot_label(ui, AMBER, "CPU temperature needs PawnIO.", AMBER);
+            ui.hyperlink_to(
+                RichText::new("Install PawnIO").size(12.0),
+                "https://pawnio.eu",
+            );
         });
-    });
+    }
 }
 
 /// Replaces the layout with one from a JSON file, after checking it.
@@ -903,7 +950,7 @@ fn drag_preview(ui: &Ui, item: LibraryItem) {
     );
 }
 
-fn layers(ui: &mut Ui, editor: &mut Editor, layout: &Layout) {
+fn layers(ui: &mut Ui, editor: &mut Editor, layout: &mut Layout, outcome: &mut Outcome) {
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.label(caps("Layers"));
@@ -923,15 +970,23 @@ fn layers(ui: &mut Ui, editor: &mut Editor, layout: &Layout) {
         );
         return;
     }
+    let mut action = None;
     ScrollArea::vertical()
         .id_salt("system-info-layers")
         .auto_shrink([false, false])
         .max_height(ui.available_height())
+        .scroll_source(NO_DRAG)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
-            for row in &texts {
-                layer_row(ui, row, GREEN, editor.hide_texts, &mut editor.selection);
-            }
+            let hidden = editor.hide_texts;
+            layer_group(
+                ui,
+                &texts,
+                GREEN,
+                hidden,
+                &mut editor.selection,
+                &mut action,
+            );
             if !texts.is_empty() && !shapes.is_empty() {
                 ui.add_space(3.0);
                 let (line, _) =
@@ -939,10 +994,81 @@ fn layers(ui: &mut Ui, editor: &mut Editor, layout: &Layout) {
                 ui.painter().rect_filled(line, 0, BORDER);
                 ui.add_space(3.0);
             }
-            for row in &shapes {
-                layer_row(ui, row, AMBER, editor.hide_shapes, &mut editor.selection);
-            }
+            let hidden = editor.hide_shapes;
+            layer_group(
+                ui,
+                &shapes,
+                AMBER,
+                hidden,
+                &mut editor.selection,
+                &mut action,
+            );
         });
+    match action {
+        Some(LayerAction::Move(element, gap)) => {
+            outcome.changed |= editor.move_layer(layout, element, gap);
+        }
+        Some(LayerAction::Delete(element)) => {
+            editor.selection = Some(element);
+            editor.delete(layout);
+            outcome.changed = true;
+        }
+        None => {}
+    }
+}
+
+/// The drag payload of a layer row.
+#[derive(Clone, Copy)]
+struct LayerDrag(ElementRef);
+
+enum LayerAction {
+    /// The element and the gap between rows it was dropped in.
+    Move(ElementRef, usize),
+    Delete(ElementRef),
+}
+
+/// The rows of one kind. A row dragged within its own kind shows where it
+/// lands and moves there when released.
+fn layer_group(
+    ui: &mut Ui,
+    rows: &[LayerRow],
+    color: Color32,
+    hidden: bool,
+    selection: &mut Option<ElementRef>,
+    action: &mut Option<LayerAction>,
+) {
+    let dragged = egui::DragAndDrop::payload::<LayerDrag>(ui.ctx())
+        .map(|drag| drag.0)
+        .filter(|element| rows.iter().any(|row| row.element == *element));
+    let rects: Vec<Rect> = rows
+        .iter()
+        .map(|row| layer_row(ui, row, color, hidden, dragged, selection, action))
+        .collect();
+    let (Some(element), Some(first), Some(last)) = (dragged, rects.first(), rects.last()) else {
+        return;
+    };
+    let Some(pointer) = ui.ctx().pointer_interact_pos() else {
+        return;
+    };
+    // The rows above the pointer give the gap. Past the ends it clamps.
+    let gap = rects
+        .iter()
+        .filter(|rect| rect.center().y < pointer.y)
+        .count();
+    let y = if gap == 0 {
+        first.top() - 1.0
+    } else {
+        rects[gap - 1].bottom() + 1.0
+    };
+    ui.painter().line_segment(
+        [pos2(first.left() + 4.0, y), pos2(last.right() - 4.0, y)],
+        Stroke::new(2.0_f32, ACCENT),
+    );
+    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    if ui.input(|input| input.pointer.any_released()) {
+        egui::DragAndDrop::clear_payload(ui.ctx());
+        *action = Some(LayerAction::Move(element, gap));
+    }
 }
 
 /// "Text" or "Shapes" in the layers heading. Clicking hides that layer on
@@ -967,15 +1093,35 @@ fn visibility(ui: &mut Ui, label: &str, hidden: &mut bool) {
     }
 }
 
+/// One layer. Click selects it, dragging reorders it and the bin on the
+/// right deletes it. Returns where the row is.
 fn layer_row(
     ui: &mut Ui,
     row: &LayerRow,
     color: Color32,
     hidden: bool,
+    dragged: Option<ElementRef>,
     selection: &mut Option<ElementRef>,
-) {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 25.0), Sense::click());
+    action: &mut Option<LayerAction>,
+) -> Rect {
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 25.0), Sense::click_and_drag());
+    response.dnd_set_drag_payload(LayerDrag(row.element));
     let selected = *selection == Some(row.element);
+    let moving = dragged == Some(row.element);
+    // The bin is a widget of its own on top of the row.
+    let bin = Rect::from_center_size(pos2(rect.right() - 14.0, rect.center().y), vec2(22.0, 22.0));
+    let bin_response = ui
+        // Sensing drags too keeps a press on the bin from dragging the row.
+        .interact(bin, response.id.with("delete"), Sense::click_and_drag())
+        .on_hover_text("Delete (Del)");
+    let hovered = dragged.is_none() && (response.hovered() || bin_response.hovered());
+    // The row and the bin overlap, so the bin decides the cursor over it.
+    if dragged.is_none() && bin_response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    } else if dragged.is_none() && response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::Grab);
+    }
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::SelectableLabel,
@@ -985,16 +1131,25 @@ fn layer_row(
         )
     });
     let painter = ui.painter();
-    if selected || response.hovered() {
-        painter.rect_filled(rect, 5, if selected { SELECTED } else { HOVER });
+    if selected || hovered || moving {
+        painter.rect_filled(rect, 5, if selected || moving { SELECTED } else { HOVER });
     }
-    let fade = if hidden { 0.4 } else { 1.0 };
+    let fade = if hidden || moving { 0.4 } else { 1.0 };
     painter.rect_filled(
         Rect::from_center_size(pos2(rect.left() + 11.0, rect.center().y), vec2(8.0, 8.0)),
         2,
         color.gamma_multiply(fade),
     );
-    let text_area = Rect::from_min_max(pos2(rect.left() + 22.0, rect.top()), rect.max);
+    let show_bin = hovered || selected;
+    let text_right = if show_bin {
+        bin.left() - 2.0
+    } else {
+        rect.right()
+    };
+    let text_area = Rect::from_min_max(
+        pos2(rect.left() + 22.0, rect.top()),
+        pos2(text_right, rect.bottom()),
+    );
     ui.painter_at(text_area).text(
         pos2(text_area.left(), rect.center().y),
         Align2::LEFT_CENTER,
@@ -1002,9 +1157,24 @@ fn layer_row(
         FontId::proportional(12.5),
         if selected { TEXT } else { MUTED }.gamma_multiply(fade),
     );
+    if show_bin && dragged.is_none() {
+        if bin_response.hovered() {
+            painter.rect_filled(bin, 5, ACCENT.gamma_multiply(0.25));
+        }
+        let tint = if bin_response.hovered() {
+            ACCENT
+        } else {
+            MUTED
+        };
+        paint_icon(painter, bin.shrink(4.0), Icon::Delete, tint);
+        if bin_response.clicked() {
+            *action = Some(LayerAction::Delete(row.element));
+        }
+    }
     if response.clicked() {
         *selection = Some(row.element);
     }
+    rect
 }
 
 #[cfg(test)]

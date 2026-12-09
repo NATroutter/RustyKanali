@@ -192,6 +192,7 @@ fn body(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
         .id_salt("system-info-properties")
         .auto_shrink([false, false])
         .max_height(ui.available_height())
+        .scroll_source(super::widgets::NO_DRAG)
         .show(ui, |ui| {
             // Room for the scroll bar.
             ui.set_width(ui.available_width() - 8.0);
@@ -792,7 +793,7 @@ fn stops(ui: &mut Ui, start: &mut Stop, end: &mut Stop) {
     gradient_preview(ui, *start, *end);
     for (label, stop) in [("Start", start), ("End", end)] {
         field(ui, label, |ui| {
-            swatch(ui, &mut stop.color);
+            super::color_picker::button(ui, &mut stop.color, false);
             slider(ui, &mut stop.position, 0..=100, " %").on_hover_text("Place along the gradient");
         });
         field(ui, "Opacity", |ui| {

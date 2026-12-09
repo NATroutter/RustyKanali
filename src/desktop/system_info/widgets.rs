@@ -12,6 +12,12 @@ use crate::overlay::model::Rgb;
 pub const LABEL_WIDTH: f32 = 92.0;
 /// Height of buttons, fields and selects in the editor.
 pub const CONTROL_HEIGHT: f32 = 28.0;
+/// Scrolling by wheel and scroll bar only. Dragging is for the elements.
+pub const NO_DRAG: egui::scroll_area::ScrollSource = egui::scroll_area::ScrollSource {
+    scroll_bar: true,
+    drag: false,
+    mouse_wheel: true,
+};
 /// Width of the value shown after a slider.
 const OUTPUT_WIDTH: f32 = 46.0;
 
@@ -132,13 +138,7 @@ pub fn number<N: Numeric>(
 
 /// A color button for a 0xRRGGBB color.
 pub fn swatch(ui: &mut Ui, rgb: &mut Rgb) -> Response {
-    let [_, red, green, blue] = rgb.0.to_be_bytes();
-    let mut bytes = [red, green, blue];
-    let response = egui::color_picker::color_edit_button_srgb(ui, &mut bytes);
-    if response.changed() {
-        *rgb = Rgb(u32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]]));
-    }
-    response
+    super::color_picker::button(ui, rgb, true)
 }
 
 /// A slider that fills the row, followed by its value.
