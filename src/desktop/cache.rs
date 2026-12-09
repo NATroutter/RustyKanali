@@ -56,10 +56,32 @@ pub fn recent() -> Vec<Layout<Recent>> {
         .collect()
 }
 
-pub fn find(id: u128) -> Option<Recent> {
-    open(&path(id, "media").ok()?, id)
-        .ok()
-        .map(|(_, item, _)| item)
+/// The cached media behind `id`, a media id the display reports. Media
+/// shown with shapes has a baked id, so it is matched through
+/// `shapes_hash`, the shapes last baked for that display size.
+pub fn find_shown(id: u128, shapes_hash: Option<u64>) -> Option<Recent> {
+    find_shown_at(&crate::settings::media_cache().ok()?, id, shapes_hash)
+}
+
+fn find_shown_at(directory: &Path, id: u128, shapes_hash: Option<u64>) -> Option<Recent> {
+    let open_media = |id: u128| {
+        open(&directory.join(format!("{id:032x}.media")), id)
+            .ok()
+            .map(|(_, item, _)| item)
+    };
+    if let Some(item) = open_media(id) {
+        return Some(item);
+    }
+    let hash = shapes_hash?;
+    let entries = directory.read_dir().ok()?;
+    entries.filter_map(Result::ok).find_map(|entry| {
+        let path = entry.path();
+        if path.extension()?.to_str()? != "media" {
+            return None;
+        }
+        let base = u128::from_str_radix(path.file_stem()?.to_str()?, 16).ok()?;
+        (bake_id(base, hash) == id).then(|| open_media(base))?
+    })
 }
 
 fn recent_at(directory: &Path) -> Vec<(SystemTime, Layout<Recent>, PathBuf)> {

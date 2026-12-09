@@ -1015,10 +1015,16 @@ impl Desktop {
         let mut media = status.media.iter().map(String::as_str);
         let first = media.next();
         let second = media.next();
+        // Media with shapes is stored on the display under its baked id.
+        let shapes_hash = self
+            .system_info
+            .baked_hashes
+            .get(format_key(format))
+            .copied();
         let from_device = |name: &str| {
             let id = name.strip_prefix("RustyKanali-")?.split('.').next()?;
             let id = u128::from_str_radix(id, 16).ok()?;
-            cache::find(id).filter(|item| item.target.format == format)
+            cache::find_shown(id, shapes_hash).filter(|item| item.target.format == format)
         };
         let full_or_left = first.and_then(from_device);
         let right = second.and_then(from_device);

@@ -45,6 +45,28 @@ fn bake_id_changes_with_base() {
 }
 
 #[test]
+fn baked_media_on_the_display_maps_back_to_its_source() {
+    let directory =
+        std::env::temp_dir().join(format!("rustykanali-source-{:032x}", media::new_id()));
+    fs::create_dir(&directory).unwrap();
+    for (id, name) in [(1_u128, "First"), (2, "Second")] {
+        let mut file = File::create(directory.join(format!("{id:032x}.media"))).unwrap();
+        file.write_all(&[b'R', b'K', b'M', 1, 0, 0]).unwrap();
+        file.write_all(&(name.len() as u16).to_le_bytes()).unwrap();
+        file.write_all(&0_u32.to_le_bytes()).unwrap();
+        file.write_all(name.as_bytes()).unwrap();
+        file.write_all(&[0, 0, 1, 1]).unwrap();
+    }
+
+    let found = find_shown_at(&directory, bake_id(2, 10), Some(10)).unwrap();
+    assert_eq!((found.id, found.name.as_str()), (2, "Second"));
+    assert_eq!(find_shown_at(&directory, 1, Some(10)).unwrap().id, 1);
+    assert!(find_shown_at(&directory, bake_id(2, 10), Some(11)).is_none());
+    assert!(find_shown_at(&directory, bake_id(2, 10), None).is_none());
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn baked_files_are_not_recent() {
     let directory =
         std::env::temp_dir().join(format!("rustykanali-baked-{:032x}", media::new_id()));
