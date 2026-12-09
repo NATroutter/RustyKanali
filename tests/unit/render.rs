@@ -2,6 +2,87 @@ use super::*;
 use std::fs;
 
 #[test]
+fn orientation_filters() {
+    let none = Orientation::default();
+    assert_eq!(none.filter(), None);
+    assert_eq!(
+        none.flip_horizontal()
+            .rotate_left()
+            .rotate_right()
+            .rotate_right()
+            .rotate_left()
+            .filter(),
+        Some("hflip".into())
+    );
+    assert_eq!(none.rotate_right().filter(), Some("transpose=1".into()));
+    assert_eq!(
+        none.rotate_right().rotate_right().filter(),
+        Some("hflip,vflip".into())
+    );
+    assert_eq!(none.rotate_left().filter(), Some("transpose=2".into()));
+    let mirrored_three = Orientation {
+        turns: 3,
+        mirrored: true,
+    };
+    assert_eq!(mirrored_three.filter(), Some("hflip,transpose=2".into()));
+}
+
+/// A 3 by 2 picture whose pixels all differ.
+fn picture() -> image::RgbaImage {
+    image::RgbaImage::from_fn(3, 2, |x, y| {
+        image::Rgba([x as u8 * 40, y as u8 * 90, 7, 255])
+    })
+}
+
+#[test]
+fn buttons_act_on_the_picture() {
+    use image::imageops;
+    let picture = picture();
+    for turns in 0..4 {
+        for mirrored in [false, true] {
+            let state = Orientation { turns, mirrored };
+            let shown = state.apply(&picture);
+            assert_eq!(
+                state.rotate_right().apply(&picture),
+                imageops::rotate90(&shown),
+                "{state:?} right"
+            );
+            assert_eq!(
+                state.rotate_left().apply(&picture),
+                imageops::rotate270(&shown),
+                "{state:?} left"
+            );
+            assert_eq!(
+                state.flip_horizontal().apply(&picture),
+                imageops::flip_horizontal(&shown),
+                "{state:?} horizontal"
+            );
+            assert_eq!(
+                state.flip_vertical().apply(&picture),
+                imageops::flip_vertical(&shown),
+                "{state:?} vertical"
+            );
+            assert_eq!(state.swaps_sides(), shown.width() == 2, "{state:?} sides");
+        }
+    }
+}
+
+#[test]
+fn four_turns_return_home() {
+    let start = Orientation::default().flip_vertical();
+    let back = start
+        .rotate_right()
+        .rotate_right()
+        .rotate_right()
+        .rotate_right();
+    assert_eq!(back, start);
+    assert_eq!(
+        Orientation::default().flip_horizontal().flip_horizontal(),
+        Orientation::default()
+    );
+}
+
+#[test]
 #[ignore = "requires FFmpeg with libx264"]
 fn crop_preview_and_split_encode_use_the_selected_source_area() {
     let folder = std::env::temp_dir().join(format!(
@@ -46,6 +127,7 @@ fn crop_preview_and_split_encode_use_the_selected_source_area() {
         false,
         Target::HALF,
         Framing::Crop(crop),
+        Orientation::default(),
         Clip::whole(preview.duration),
         Command::spawn,
         |fraction| progress.push(fraction),
@@ -95,6 +177,7 @@ fn crop_preview_and_split_encode_use_the_selected_source_area() {
             false,
             target,
             Framing::FIT_ON_BLACK,
+            Orientation::default(),
             Clip::default(),
             Command::spawn,
             |_| {},
@@ -162,6 +245,7 @@ fn crop_preview_and_split_encode_use_the_selected_source_area() {
         false,
         Target::FULL,
         Framing::FIT_ON_BLACK,
+        Orientation::default(),
         clip,
         Command::spawn,
         |_| {},
@@ -246,6 +330,7 @@ fn bake_draws_shapes_and_keeps_length() {
             false,
             target,
             Framing::FIT_ON_BLACK,
+            Orientation::default(),
             Clip::whole(Some(3.0)),
             Command::spawn,
             |_| {},

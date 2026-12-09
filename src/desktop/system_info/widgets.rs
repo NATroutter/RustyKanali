@@ -407,6 +407,10 @@ pub enum Icon {
     Undo,
     Redo,
     Grid,
+    RotateLeft,
+    RotateRight,
+    FlipHorizontal,
+    FlipVertical,
 }
 
 pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -495,6 +499,35 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(&[(4.0, 15.0), (20.0, 15.0)]);
             line(&[(9.0, 4.0), (9.0, 20.0)]);
             line(&[(15.0, 4.0), (15.0, 20.0)]);
+        }
+        Icon::RotateLeft | Icon::RotateRight => {
+            // Three quarters of a circle with an arrow at its open end.
+            let flip = |x: f32| {
+                if icon == Icon::RotateLeft {
+                    24.0 - x
+                } else {
+                    x
+                }
+            };
+            let points: Vec<(f32, f32)> = (0..=12)
+                .map(|step| {
+                    let angle = (-45.0 + 270.0 * step as f32 / 12.0).to_radians();
+                    (flip(12.0 + 7.5 * angle.cos()), 12.0 + 7.5 * angle.sin())
+                })
+                .collect();
+            line(&points);
+            let (x, y) = points[0];
+            line(&[(flip(flip(x) - 4.5), y - 1.0), (x, y), (x, y + 4.5)]);
+        }
+        Icon::FlipHorizontal => {
+            line(&[(12.0, 3.0), (12.0, 21.0)]);
+            line(&[(9.5, 6.0), (3.0, 18.0), (9.5, 18.0), (9.5, 6.0)]);
+            line(&[(14.5, 6.0), (21.0, 18.0), (14.5, 18.0), (14.5, 6.0)]);
+        }
+        Icon::FlipVertical => {
+            line(&[(3.0, 12.0), (21.0, 12.0)]);
+            line(&[(6.0, 9.5), (18.0, 3.0), (18.0, 9.5), (6.0, 9.5)]);
+            line(&[(6.0, 14.5), (18.0, 21.0), (18.0, 14.5), (6.0, 14.5)]);
         }
     }
 }

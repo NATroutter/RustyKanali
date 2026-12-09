@@ -322,6 +322,7 @@ fn apply_over_black(format: Format, host: &mut Host, events: &Events) -> Result<
             half: false,
         },
         render::Framing::FIT_ON_BLACK,
+        render::Orientation::default(),
         render::Clip::whole(Some(60.0)),
         |command| events.spawn_owned(command),
         |fraction| events.send(Event::PlaybackProgress(label.clone(), Some(fraction))),
@@ -375,6 +376,7 @@ fn prepare_and_apply(
             false,
             item.target,
             source.framing,
+            source.orientation,
             source.clip,
             |command| events.spawn_owned(command),
             |fraction| {

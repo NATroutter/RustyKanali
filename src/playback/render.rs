@@ -60,6 +60,89 @@ impl Framing {
     }
 }
 
+/// How media is turned and mirrored before it is framed: mirrored left to
+/// right first, then turned clockwise by quarter turns. These eight states
+/// cover every mix of 90 degree turns and flips.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Orientation {
+    turns: u8,
+    mirrored: bool,
+}
+
+impl Orientation {
+    /// Turns the picture as shown a quarter turn clockwise.
+    pub fn rotate_right(self) -> Self {
+        Self {
+            turns: (self.turns + 1) % 4,
+            ..self
+        }
+    }
+
+    pub fn rotate_left(self) -> Self {
+        Self {
+            turns: (self.turns + 3) % 4,
+            ..self
+        }
+    }
+
+    /// Mirrors the picture as shown left to right. Mirroring reverses the
+    /// direction of the turns that follow it.
+    pub fn flip_horizontal(self) -> Self {
+        Self {
+            turns: (4 - self.turns) % 4,
+            mirrored: !self.mirrored,
+        }
+    }
+
+    /// Mirrors the picture as shown top to bottom: a left to right mirror
+    /// and a half turn.
+    pub fn flip_vertical(self) -> Self {
+        Self {
+            turns: (6 - self.turns) % 4,
+            mirrored: !self.mirrored,
+        }
+    }
+
+    /// Whether width and height trade places.
+    pub fn swaps_sides(self) -> bool {
+        self.turns % 2 == 1
+    }
+
+    /// The FFmpeg filters, or `None` when the media stays as it is.
+    fn filter(self) -> Option<String> {
+        let turn = match (self.turns, self.mirrored) {
+            (0, false) => return None,
+            (0, true) => return Some("hflip".into()),
+            // A mirror and a half turn is a top to bottom mirror.
+            (2, true) => return Some("vflip".into()),
+            (1, _) => "transpose=1",
+            (2, _) => "hflip,vflip",
+            _ => "transpose=2",
+        };
+        Some(if self.mirrored {
+            format!("hflip,{turn}")
+        } else {
+            turn.to_owned()
+        })
+    }
+
+    /// `image` turned and mirrored as the encoded media will be.
+    pub fn apply(self, image: &image::RgbaImage) -> image::RgbaImage {
+        use image::imageops;
+        let mirrored = if self.mirrored {
+            imageops::flip_horizontal(image)
+        } else {
+            image.clone()
+        };
+        match self.turns {
+            1 => imageops::rotate90(&mirrored),
+            2 => imageops::rotate180(&mirrored),
+            3 => imageops::rotate270(&mirrored),
+            _ => mirrored,
+        }
+    }
+}
+
 pub struct Preview {
     pub image: image::RgbaImage,
     pub duration: Option<f64>,
@@ -242,11 +325,14 @@ fn duration(log: &str) -> Option<f64> {
     (total.is_finite() && total > 0.0).then_some(total)
 }
 
+// Every caller sets each of these, so a parameter struct would only move them.
+#[allow(clippy::too_many_arguments)]
 pub fn encode(
     path: &Path,
     image_only: bool,
     target: Target,
     framing: Framing,
+    orientation: Orientation,
     clip: Clip,
     spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
     progress: impl FnMut(f32),
@@ -262,7 +348,12 @@ pub fn encode(
         command.arg("-t").arg(seconds(end - clip.start.max(0.0)));
     }
     let (width, height, fps) = (target.width(), target.height(), target.fps(kind as u8));
-    let filter = framing.filter(width, height);
+    // The turn comes first, so the crop applies to the picture as shown.
+    let framing = framing.filter(width, height);
+    let filter = match orientation.filter() {
+        Some(turn) => format!("{turn},{framing}"),
+        None => framing,
+    };
     command
         .args(PROGRESS_ARGS)
         .arg("-vf")
@@ -499,6 +590,7 @@ fn bake_still(
         true,
         target,
         Framing::FIT_ON_BLACK,
+        Orientation::default(),
         Clip::whole(Some(60.0)),
         |command| spawn(command),
         progress,

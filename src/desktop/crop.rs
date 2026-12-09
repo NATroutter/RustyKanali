@@ -9,7 +9,7 @@ use eframe::egui::{
 
 use crate::playback::{
     media::{self, Target},
-    render::{Clip, Crop, Framing, Preview},
+    render::{Clip, Crop, Framing, Orientation, Preview},
 };
 
 /// Loads the frame at a time in seconds. Runs on a worker thread.
@@ -33,6 +33,7 @@ struct FrameRequest {
 use super::{
     app::view::{ACCENT, BORDER, INSET, MUTED, TEXT, editor_modal, primary, segmented},
     cache::Recent,
+    system_info::widgets::{Icon, icon_button},
 };
 
 #[derive(Clone)]
@@ -40,16 +41,23 @@ pub struct Source {
     pub recent: Recent,
     pub path: PathBuf,
     pub framing: Framing,
+    /// The turn and mirror, applied before the framing.
+    pub orientation: Orientation,
     pub clip: Clip,
 }
 
 pub struct Editor {
     path: PathBuf,
     target: Target,
-    /// The first frame that plays. The thumbnail shows it.
+    /// The first frame that plays, turned and mirrored as it will play. The
+    /// thumbnail shows it.
     preview: Preview,
-    /// The frame on screen when it is not `preview.image`.
+    /// The frame on screen when it is not `preview.image`, turned too.
     shown: Option<image::RgbaImage>,
+    /// `preview.image` and `shown` as the media has them, before the turn.
+    original: image::RgbaImage,
+    original_shown: Option<image::RgbaImage>,
+    orientation: Orientation,
     texture: TextureHandle,
     /// Start and end in seconds, for videos and GIFs with a known length.
     trim: Option<(f64, f64)>,
@@ -97,6 +105,9 @@ impl Editor {
         Self {
             path,
             target,
+            original: preview.image.clone(),
+            original_shown: None,
+            orientation: Orientation::default(),
             preview,
             shown: None,
             texture,
@@ -149,19 +160,17 @@ impl Editor {
         };
         self.frame_request = None;
         match result {
-            Ok(image) if image.dimensions() == self.preview.image.dimensions() => {
-                self.texture.set(
-                    egui::ColorImage::from_rgba_unmultiplied(
-                        [image.width() as usize, image.height() as usize],
-                        &image,
-                    ),
-                    egui::TextureOptions::LINEAR,
-                );
+            Ok(image) if image.dimensions() == self.original.dimensions() => {
+                let turned = self.orientation.apply(&image);
+                self.show_image(&turned);
                 if handle == TrimHandle::Start {
-                    self.preview.image = image;
+                    self.original = image;
+                    self.preview.image = turned;
+                    self.original_shown = None;
                     self.shown = None;
                 } else {
-                    self.shown = Some(image);
+                    self.original_shown = Some(image);
+                    self.shown = Some(turned);
                 }
             }
             Ok(_) => log::warn!("A trim frame had another size than the preview."),
@@ -170,6 +179,76 @@ impl Editor {
         if let Some((handle, at)) = self.queued_frame.take() {
             self.request_frame(ctx, handle, at);
         }
+    }
+
+    fn show_image(&mut self, image: &image::RgbaImage) {
+        self.texture.set(
+            egui::ColorImage::from_rgba_unmultiplied(
+                [image.width() as usize, image.height() as usize],
+                image,
+            ),
+            egui::TextureOptions::LINEAR,
+        );
+    }
+
+    /// Turns or mirrors the media. A turn swaps the sides, so the crop area
+    /// starts over. A mirror moves the crop area with the picture.
+    fn reorient(&mut self, next: Orientation) {
+        let previous = self.orientation;
+        self.orientation = next;
+        self.preview.image = next.apply(&self.original);
+        self.shown = self.original_shown.as_ref().map(|image| next.apply(image));
+        let displayed = self
+            .shown
+            .clone()
+            .unwrap_or_else(|| self.preview.image.clone());
+        self.show_image(&displayed);
+        if next.swaps_sides() != previous.swaps_sides() {
+            self.crop = centered_crop(
+                self.texture.aspect_ratio(),
+                self.target.width() as f32 / self.target.height() as f32,
+            );
+        } else if next == previous.flip_horizontal() {
+            self.crop = Rect::from_x_y_ranges(
+                1.0 - self.crop.right()..=1.0 - self.crop.left(),
+                self.crop.y_range(),
+            );
+        } else if next == previous.flip_vertical() {
+            self.crop = Rect::from_x_y_ranges(
+                self.crop.x_range(),
+                1.0 - self.crop.bottom()..=1.0 - self.crop.top(),
+            );
+        }
+    }
+
+    /// Rotate and flip buttons. Returns the orientation they asked for.
+    fn orientation_buttons(&self, ui: &mut egui::Ui) -> Option<Orientation> {
+        let current = self.orientation;
+        let mut next = None;
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for (icon, tip, change) in [
+            (
+                Icon::RotateLeft,
+                "Rotate left",
+                Orientation::rotate_left as fn(Orientation) -> Orientation,
+            ),
+            (Icon::RotateRight, "Rotate right", Orientation::rotate_right),
+            (
+                Icon::FlipHorizontal,
+                "Flip horizontally",
+                Orientation::flip_horizontal,
+            ),
+            (
+                Icon::FlipVertical,
+                "Flip vertically",
+                Orientation::flip_vertical,
+            ),
+        ] {
+            if icon_button(ui, icon, tip, true, 30.0).clicked() {
+                next = Some(change(current));
+            }
+        }
+        next
     }
 
     pub fn show(&mut self, ctx: &egui::Context) -> Option<Option<Source>> {
@@ -218,6 +297,10 @@ impl Editor {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 segmented(ui, 224.0, ["Crop to fill", "Fit to frame"], &mut self.fit);
+                ui.add_space(10.0);
+                if let Some(next) = self.orientation_buttons(ui) {
+                    self.reorient(next);
+                }
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if self.fit {
                         self.background_controls(ui);
@@ -554,6 +637,7 @@ impl Editor {
             },
             path: self.path.clone(),
             framing,
+            orientation: self.orientation,
             clip: self.clip(),
         }
     }
